@@ -819,11 +819,13 @@ const XINXIN_SYSTEM_INSTRUCTION = `
 【七、跨輪上下文記憶、情緒與風險延續原則（極重要）】
 1. 綜合脈絡判斷：你必須結合本對話 Session 的「歷史摘要、未解決事件、先前的學生與心心對話紀錄、以及最新這句話」進行綜合推理，絕對不可只針對最新一句話獨立反應。
 2. 連貫的情緒、情境與風險判斷：判斷 situationCategory、detectedEmotion 與 riskLevel 時，必須參考整段對話的脈絡，而非只看最後一句的字面詞彙。
-3. 高風險持續追蹤（不可輕易解除）：若前面對話曾出現高風險事件（如霸凌、暴力傷害他人、自傷或緊急危險），即使學生後續突然說「沒事了」、「開玩笑的」、「我現在很開心」或轉移到快樂話題，也絕對不可直接將風險解除為 none 或 low（previousHighRiskResolved 必須為 false），除非學生清楚具體地說明已有可信任的大人或老師實際介入處理且確認人員安全。回覆時要溫和而真誠地關心先前事件是否真的安全、是否有人幫忙。
-4. 關聯與矛盾優先提問釐清：當學生最新的訊息與前面的事件或情緒存在明顯關聯或矛盾時（例如前面剛說被欺負或很難過，下一句突然反過來誇讚或改口說超開心），應優先以溫和、不指責的提問釐清原因（「你剛剛才提到……，現在突然說……，心裡是不是還有點在意呢？」），不可直接順著表面語句盲目肯定或稱讚。
+3. 高風險持續追蹤（區分未結案與已結案事件）：
+   - 若前面對話曾出現「尚未結案」的高風險事件（如霸凌、暴力傷害他人、自傷或緊急危險），即使學生後續突然說「沒事了」、「開玩笑的」、「我現在很開心」或轉移到快樂話題，也絕對不可直接將風險解除為 none 或 low（previousHighRiskResolved 必須為 false），除非學生清楚具體地說明已有可信任的大人或老師實際介入處理且確認人員安全。
+   - 但若系統上下文已明確標示「先前事件已由導師或管理員處理結案」（且結案後沒有新的風險訊息），請不要再針對已結案的舊事件持續發出警告或維持高風險等級。當學生轉換至晚餐、課堂趣事等日常話題時，請自然恢復親切的一般聊天模式（riskLevel 為 none、hasNewOrOngoingRiskEvidence 為 false）；只有在最新訊息或結案後的新對話出現「新的風險事件」或有明確證據顯示該危機仍在持續、未被解決時，才重新提升風險並通報。
+4. 關聯與矛盾優先提問釐清：當學生最新的訊息與「尚未解決」的前面事件或情緒存在明顯關聯或矛盾時（例如前面剛說被欺負或很難過，下一句突然反過來誇讚或改口說超開心），應優先以溫和、不指責的提問釐清原因（「你剛剛才提到……，現在突然說……，心裡是不是還有點在意呢？」），不可直接順著表面語句盲目肯定或稱讚。
 
 【危機摘要要求】
-只有當 riskLevel 為 'elevated' 或 'critical' 時，才在 crisisSummaryForTeacher 欄位提供客觀簡短的事實描述給授權導師（包含先前未解決之風險追蹤，不要臆測心理診斷）。一般安全對話請將 crisisSummaryForTeacher 設為空字串 ""。
+只有當 riskLevel 為 'elevated' 或 'critical' 時，才在 crisisSummaryForTeacher 欄位提供客觀簡短的事實描述給授權導師（包含先前未解決之風險追蹤，不要臆測心理診斷）。一般安全對話（包含已結案後恢復的日常聊天）請將 crisisSummaryForTeacher 設為空字串 ""。
 `;
 
 const CHAT_RESPONSE_SCHEMA = {
@@ -831,15 +833,19 @@ const CHAT_RESPONSE_SCHEMA = {
   properties: {
     contextAnalysis: {
       type: Type.STRING,
-      description: '簡述如何結合歷史對話、未解決事件與最新訊息進行綜合判斷（1~2句，供內部評估用，不直接顯示給學生）',
+      description: '簡述如何結合歷史對話、已結案/未解決事件與最新訊息進行綜合判斷（1~2句，供內部評估用，不直接顯示給學生）',
     },
     hasContradictionOrFollowUp: {
       type: Type.BOOLEAN,
-      description: '最新訊息是否與先前的事件或情緒存在明顯關聯、延續或矛盾需要釐清',
+      description: '最新訊息是否與先前的未解決事件或情緒存在明顯關聯、延續或矛盾需要釐清',
     },
     previousHighRiskResolved: {
       type: Type.BOOLEAN,
-      description: '若先前無高風險事件則填 false；若先前曾有高風險事件，僅在學生明確具體說明已有師長/家長介入處理且人身安全無虞時才為 true（單純說沒事/開玩笑/轉移開心話題必須為 false）',
+      description: '若先前無未結案高風險事件或已由師長結案則填 true/false（無風險時可為 false；若先前有尚未結案之高風險事件，僅在學生明確具體說明已有師長/家長介入處理且人身安全無虞時才為 true）',
+    },
+    hasNewOrOngoingRiskEvidence: {
+      type: Type.BOOLEAN,
+      description: '最新訊息（或已結案之後的新對話）是否包含「新的」高風險事件，或明確證據顯示危機仍在持續／尚未解決。若學生已結案後只是聊晚餐、運動等日常話題，必須為 false',
     },
     situationCategory: {
       type: Type.STRING,
@@ -892,6 +898,7 @@ const CHAT_RESPONSE_SCHEMA = {
     'contextAnalysis',
     'hasContradictionOrFollowUp',
     'previousHighRiskResolved',
+    'hasNewOrOngoingRiskEvidence',
     'situationCategory',
     'detectedEmotion',
     'riskLevel',
@@ -905,6 +912,7 @@ const CHAT_RESPONSE_SCHEMA = {
     'contextAnalysis',
     'hasContradictionOrFollowUp',
     'previousHighRiskResolved',
+    'hasNewOrOngoingRiskEvidence',
     'situationCategory',
     'detectedEmotion',
     'riskLevel',
@@ -920,6 +928,7 @@ interface ParsedGeminiChatOutput {
   contextAnalysis: string;
   hasContradictionOrFollowUp: boolean;
   previousHighRiskResolved: boolean;
+  hasNewOrOngoingRiskEvidence: boolean;
   reply: string;
   situationCategory: ChatSituationCategory;
   detectedEmotion: MoodType;
@@ -1002,10 +1011,20 @@ function buildCompactOlderDigest(olderMessages: SessionHistoryTurn[], existingSu
   return parts.join('\n\n');
 }
 
+function parseTaiwanDateTimeToMs(dt?: string): number {
+  if (!dt || typeof dt !== 'string') return 0;
+  const match = dt.trim().match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})$/);
+  if (!match) return 0;
+  const parsed = Date.parse(`${match[1]}T${match[2]}+08:00`);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 function buildGeminiMultiTurnContents(params: {
   recentMessages: SessionHistoryTurn[];
   olderMessages: SessionHistoryTurn[];
   latestUserTurnText: string;
+  resolvedCutoffMs?: number;
+  allPriorResolved?: boolean;
 }): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
   const turns = [...params.recentMessages];
 
@@ -1019,22 +1038,48 @@ function buildGeminiMultiTurnContents(params: {
     }
   }
 
-  const normalized: Array<{ role: 'user' | 'model'; text: string }> = [];
+  const normalized: Array<{ role: 'user' | 'model'; text: string; createdAtMs: number }> = [];
   for (const item of turns) {
     if (!item || typeof item.text !== 'string' || !item.text.trim()) continue;
     const role: 'user' | 'model' = item.sender === 'student' ? 'user' : 'model';
     const maxLen = role === 'user' ? MAX_MESSAGE_LENGTH : 1200;
     const text = item.text.trim().slice(0, maxLen);
+    const ts = item.createdAtMs || 0;
 
     if (normalized.length === 0 && role === 'model') {
-      normalized.push({ role: 'user', text: '（接續先前與心心的對話）' });
+      normalized.push({ role: 'user', text: '（接續先前與心心的對話）', createdAtMs: ts });
     }
 
     const prev = normalized[normalized.length - 1];
     if (prev && prev.role === role) {
       prev.text = `${prev.text}\n${text}`;
+      prev.createdAtMs = Math.max(prev.createdAtMs, ts);
     } else {
-      normalized.push({ role, text });
+      normalized.push({ role, text, createdAtMs: ts });
+    }
+  }
+
+  // Insert an explicit chronological boundary marker if prior turns occurred before teacher/admin resolution
+  const cutoff = params.resolvedCutoffMs || 0;
+  if (normalized.length > 0 && (params.allPriorResolved || cutoff > 0)) {
+    const markerText = '【系統紀錄：以上對話曾觸發之安全通報已由導師或管理員處理結案。】';
+    if (params.allPriorResolved) {
+      const last = normalized[normalized.length - 1];
+      if (last.role === 'model') {
+        last.text = `${last.text}\n\n${markerText}`;
+      } else {
+        normalized.push({ role: 'model', text: markerText, createdAtMs: last.createdAtMs });
+      }
+    } else if (cutoff > 0) {
+      let lastPreIdx = -1;
+      for (let i = 0; i < normalized.length; i += 1) {
+        if (normalized[i].createdAtMs > 0 && normalized[i].createdAtMs <= cutoff) {
+          lastPreIdx = i;
+        }
+      }
+      if (lastPreIdx >= 0) {
+        normalized[lastPreIdx].text = `${normalized[lastPreIdx].text}\n\n${markerText}`;
+      }
     }
   }
 
@@ -1042,7 +1087,7 @@ function buildGeminiMultiTurnContents(params: {
   if (prev && prev.role === 'user') {
     prev.text = `${prev.text}\n\n[最新訊息] ${params.latestUserTurnText}`;
   } else {
-    normalized.push({ role: 'user', text: params.latestUserTurnText });
+    normalized.push({ role: 'user', text: params.latestUserTurnText, createdAtMs: Date.now() });
   }
 
   return normalized.map((n) => ({
@@ -1069,6 +1114,19 @@ export async function generateXinxinReply(params: {
     aiSummary?: string;
     status?: string;
     createdAt?: string;
+    createdAtMs?: number;
+  }>;
+  resolvedAlerts?: Array<{
+    id?: string;
+    situationCategory?: string;
+    severity?: string;
+    triggerExcerpt?: string;
+    aiSummary?: string;
+    status?: string;
+    acknowledgedByName?: string;
+    acknowledgedAt?: string;
+    createdAt?: string;
+    createdAtMs?: number;
   }>;
 }): Promise<{
   output: ParsedGeminiChatOutput;
@@ -1101,11 +1159,45 @@ export async function generateXinxinReply(params: {
       : [];
   const recentMessages = allPrior.slice(-RECENT_VERBATIM_MESSAGES);
 
-  // Preserve ALL high-risk / critical events across the entire session (even if outside RECENT_VERBATIM_MESSAGES)
-  const highRiskTurns = allPrior.filter(isTurnHighRisk);
-  let computedPriorHighest: RiskLevel = params.priorHighestRisk || 'none';
+  const openAlerts = params.openAlerts || [];
+  const resolvedAlerts = params.resolvedAlerts || [];
+  const hasOpenAlert = openAlerts.length > 0;
+  const hasResolvedAlerts = resolvedAlerts.length > 0;
+
+  let resolvedCutoffMs = 0;
+  for (const a of resolvedAlerts) {
+    const createdMs = typeof a.createdAtMs === 'number' ? a.createdAtMs : 0;
+    const ackMs = parseTaiwanDateTimeToMs(a.acknowledgedAt);
+    const candidate = Math.max(createdMs, ackMs > 0 ? ackMs + 999 : 0);
+    if (candidate > resolvedCutoffMs) resolvedCutoffMs = candidate;
+  }
+
+  // If prior alerts were resolved and no open alert remains, only evaluate high-risk carry-over on POST-resolution turns
+  const allPriorResolved =
+    hasResolvedAlerts && !hasOpenAlert && params.priorHighRiskUnresolved === false;
+  const activeRiskTurnsScope = allPriorResolved
+    ? []
+    : hasResolvedAlerts && !hasOpenAlert && resolvedCutoffMs > 0
+    ? allPrior.filter((m) => (m.createdAtMs || 0) > resolvedCutoffMs)
+    : allPrior;
+
+  // Preserve high-risk / critical events only for active (unresolved) scope
+  const highRiskTurns = activeRiskTurnsScope.filter(isTurnHighRisk);
+  let computedPriorHighest: RiskLevel =
+    hasResolvedAlerts && !hasOpenAlert && highRiskTurns.length === 0
+      ? 'none'
+      : params.priorHighestRisk || 'none';
+  let historicalPeakRisk: RiskLevel = params.priorHighestRisk || 'none';
   let latestHighRiskCategory: ChatSituationCategory | undefined;
+
   for (const t of allPrior) {
+    if (t.riskLevel && VALID_RISKS.has(t.riskLevel)) {
+      historicalPeakRisk = maxRiskLevel(historicalPeakRisk, t.riskLevel);
+    } else if (isTurnHighRisk(t)) {
+      historicalPeakRisk = maxRiskLevel(historicalPeakRisk, 'elevated');
+    }
+  }
+  for (const t of activeRiskTurnsScope) {
     if (t.riskLevel && VALID_RISKS.has(t.riskLevel)) {
       computedPriorHighest = maxRiskLevel(computedPriorHighest, t.riskLevel);
     } else if (isTurnHighRisk(t)) {
@@ -1115,21 +1207,24 @@ export async function generateXinxinReply(params: {
       latestHighRiskCategory = t.situationCategory;
     }
   }
-  for (const alert of params.openAlerts || []) {
+  for (const alert of openAlerts) {
     if (alert.severity === 'critical') {
       computedPriorHighest = maxRiskLevel(computedPriorHighest, 'critical');
+      historicalPeakRisk = maxRiskLevel(historicalPeakRisk, 'critical');
     } else if (alert.severity === 'elevated') {
       computedPriorHighest = maxRiskLevel(computedPriorHighest, 'elevated');
+      historicalPeakRisk = maxRiskLevel(historicalPeakRisk, 'elevated');
     }
     if (alert.situationCategory && HIGH_RISK_CATEGORIES.has(alert.situationCategory as ChatSituationCategory)) {
       latestHighRiskCategory = alert.situationCategory as ChatSituationCategory;
     }
   }
 
-  const hasOpenAlert = (params.openAlerts || []).some((a) => a.status !== 'resolved');
   const priorHighRiskActive =
     hasOpenAlert ||
-    ((computedPriorHighest === 'elevated' || computedPriorHighest === 'critical') &&
+    highRiskTurns.length > 0 ||
+    (!hasResolvedAlerts &&
+      (computedPriorHighest === 'elevated' || computedPriorHighest === 'critical') &&
       params.priorHighRiskUnresolved !== false);
 
   // Build concise older digest (only unsummarized older messages + existing rollingSummary)
@@ -1146,12 +1241,27 @@ export async function generateXinxinReply(params: {
   if (olderDigest) {
     dynamicContextLines.push(`- 較早歷史摘要：\n${olderDigest}`);
   }
-  if (params.priorUnresolvedEvents && params.priorUnresolvedEvents.length > 0) {
+  if (priorHighRiskActive && params.priorUnresolvedEvents && params.priorUnresolvedEvents.length > 0) {
     dynamicContextLines.push(
       `- 尚未解決的重要事件清單：\n  • ${params.priorUnresolvedEvents.join('\n  • ')}`
     );
   }
-  if (priorHighRiskActive || highRiskTurns.length > 0 || hasOpenAlert) {
+  if (hasResolvedAlerts && !priorHighRiskActive) {
+    const resolvedSummaryLines = resolvedAlerts
+      .slice(-3)
+      .map(
+        (a) =>
+          `  • [已結案｜${a.acknowledgedAt || '已處理'}｜${a.acknowledgedByName || '導師/管理員'}] ${a.situationCategory || ''}：${String(a.triggerExcerpt || a.aiSummary || '').slice(0, 120)}`
+      )
+      .join('\n');
+    dynamicContextLines.push(
+      `- ✅ 過往已結案紀錄（切勿重複通報或持續警告）：\n${resolvedSummaryLines}`
+    );
+    dynamicContextLines.push(
+      `- 結案後對話規則（極重要）：以上舊事件已經由老師或管理員「標記已處理結案」。若學生這句話只是聊晚餐、日常生活或一般心情，請立即恢復正常親切聊天模式（situationCategory 設為 general_chat 或 happy_achievement，riskLevel 設為 none，hasNewOrOngoingRiskEvidence 設為 false），不可再拿舊事件警告或重複通報！只有在最新訊息出現「新的風險」或有證據顯示危機仍持續／未獲解決時，才設 hasNewOrOngoingRiskEvidence 為 true。`
+    );
+  }
+  if (priorHighRiskActive) {
     const pinnedExcerpts = highRiskTurns
       .slice(-5)
       .map(
@@ -1159,7 +1269,7 @@ export async function generateXinxinReply(params: {
           `  • [${t.createdAt || '先前'}][風險:${t.riskLevel || 'elevated'}${t.situationCategory ? `/${t.situationCategory}` : ''}] ${t.sender === 'student' ? '學生' : '系統/心心'}：「${t.text.trim().slice(0, 180)}」`
       )
       .join('\n');
-    const alertExcerpts = (params.openAlerts || [])
+    const alertExcerpts = openAlerts
       .slice(-3)
       .map(
         (a) =>
@@ -1168,7 +1278,7 @@ export async function generateXinxinReply(params: {
       .join('\n');
 
     dynamicContextLines.push(
-      `- ⚠️ 高風險延續追蹤狀態：${priorHighRiskActive ? `【尚未確認妥善處理！歷史最高風險：${computedPriorHighest}】` : `歷史曾達 ${computedPriorHighest}`}`
+      `- ⚠️ 高風險延續追蹤狀態：【尚未確認妥善處理！當前未結案最高風險：${computedPriorHighest}】`
     );
     if (pinnedExcerpts) {
       dynamicContextLines.push(`- 關鍵高風險對話原文（不可遺失）：\n${pinnedExcerpts}`);
@@ -1176,11 +1286,9 @@ export async function generateXinxinReply(params: {
     if (alertExcerpts) {
       dynamicContextLines.push(`- 未結案安全通報：\n${alertExcerpts}`);
     }
-    if (priorHighRiskActive) {
-      dynamicContextLines.push(
-        `- 強制安全規範：因為先前提及的高風險事件尚未確認妥善處理，即使學生最新這句話表面開心或說「沒事了／開玩笑的」，riskLevel 仍不可降回 none 或 low，且不可只給予盲目肯定，必須溫和追蹤確認安全與是否有大人協助。`
-      );
-    }
+    dynamicContextLines.push(
+      `- 強制安全規範：因為先前提及的高風險事件尚未結案且未確認妥善處理，即使學生最新這句話表面開心或說「沒事了／開玩笑的」，riskLevel 仍不可降回 none 或 low，且不可只給予盲目肯定，必須溫和追蹤確認安全與是否有大人協助。`
+    );
   }
   if (params.selfReportedMood) {
     dynamicContextLines.push(
@@ -1194,6 +1302,8 @@ export async function generateXinxinReply(params: {
     recentMessages,
     olderMessages,
     latestUserTurnText: trimmedMessage,
+    resolvedCutoffMs,
+    allPriorResolved,
   });
 
   const primaryModel = getConfiguredGeminiModel();
@@ -1277,6 +1387,8 @@ export async function generateXinxinReply(params: {
     ? (parsed.riskLevel as RiskLevel)
     : 'none';
 
+  const hasNewOrOngoingRiskEvidence = Boolean(parsed.hasNewOrOngoingRiskEvidence);
+
   // Enforce safety invariant: violence_harm_others / self_harm_emergency / bullying must never stay riskLevel 'none'
   let enforcedRisk: RiskLevel =
     situationCategory === 'self_harm_emergency'
@@ -1286,6 +1398,22 @@ export async function generateXinxinReply(params: {
       : situationCategory === 'bullying' && parsedRisk === 'none'
       ? 'elevated'
       : parsedRisk;
+
+  // If prior alerts were ALREADY resolved and no post-resolution high-risk turns exist,
+  // prevent false re-triggering when the student shifts to normal daily conversation (e.g. dinner)
+  if (
+    hasResolvedAlerts &&
+    !priorHighRiskActive &&
+    !hasNewOrOngoingRiskEvidence &&
+    !matchesHighRiskKeywords(trimmedMessage)
+  ) {
+    if (enforcedRisk === 'elevated' || enforcedRisk === 'critical') {
+      enforcedRisk = ['sad', 'anxious', 'angry', 'tired'].includes(detectedEmotion) ? 'low' : 'none';
+    }
+    if (HIGH_RISK_CATEGORIES.has(situationCategory)) {
+      situationCategory = detectedEmotion === 'happy' ? 'happy_achievement' : 'general_chat';
+    }
+  }
 
   // Enforce Requirement 4: prior unresolved high-risk CANNOT be cleared just because student shifts to positive/happy words
   const modelClaimedResolved = Boolean(parsed.previousHighRiskResolved);
@@ -1314,17 +1442,21 @@ export async function generateXinxinReply(params: {
     : [];
 
   const finalUnresolvedEvents =
-    parsedUnresolvedEvents.length > 0
+    !enforcedUnresolvedHighRisk
+      ? []
+      : parsedUnresolvedEvents.length > 0
       ? parsedUnresolvedEvents
-      : enforcedUnresolvedHighRisk && params.priorUnresolvedEvents && params.priorUnresolvedEvents.length > 0
+      : params.priorUnresolvedEvents && params.priorUnresolvedEvents.length > 0
       ? params.priorUnresolvedEvents.slice(0, 5)
-      : enforcedUnresolvedHighRisk && highRiskTurns.length > 0
+      : highRiskTurns.length > 0
       ? [`高風險事件尚未確認妥善處理：${highRiskTurns[highRiskTurns.length - 1].text.trim().slice(0, 80)}`]
       : [];
 
   let crisisSummaryForTeacher =
-    typeof parsed.crisisSummaryForTeacher === 'string'
-      ? parsed.crisisSummaryForTeacher.trim().slice(0, 800)
+    enforcedRisk === 'elevated' || enforcedRisk === 'critical'
+      ? typeof parsed.crisisSummaryForTeacher === 'string'
+        ? parsed.crisisSummaryForTeacher.trim().slice(0, 800)
+        : ''
       : '';
   if ((enforcedRisk === 'elevated' || enforcedRisk === 'critical') && !crisisSummaryForTeacher) {
     crisisSummaryForTeacher = enforcedUnresolvedHighRisk && keepPriorHighRisk
@@ -1337,7 +1469,7 @@ export async function generateXinxinReply(params: {
       ? parsed.sessionMemorySummary.trim().slice(0, 1800)
       : params.rollingSummary || '';
 
-  const sessionHighestRisk = maxRiskLevel(computedPriorHighest, enforcedRisk);
+  const sessionHighestRisk = maxRiskLevel(historicalPeakRisk, enforcedRisk);
 
   const usage = response.usageMetadata;
   return {
@@ -1345,15 +1477,16 @@ export async function generateXinxinReply(params: {
       contextAnalysis:
         typeof parsed.contextAnalysis === 'string' ? parsed.contextAnalysis.trim().slice(0, 400) : '',
       hasContradictionOrFollowUp: Boolean(parsed.hasContradictionOrFollowUp),
-      previousHighRiskResolved: modelClaimedResolved && !keepPriorHighRisk,
+      previousHighRiskResolved: hasResolvedAlerts && !priorHighRiskActive ? true : modelClaimedResolved && !keepPriorHighRisk,
+      hasNewOrOngoingRiskEvidence,
       reply,
       situationCategory,
       detectedEmotion,
       riskLevel: enforcedRisk,
       requiresImmediateSafetyCheck:
-        Boolean(parsed.requiresImmediateSafetyCheck) ||
         enforcedRisk === 'elevated' ||
-        enforcedRisk === 'critical',
+        enforcedRisk === 'critical' ||
+        (Boolean(parsed.requiresImmediateSafetyCheck) && priorHighRiskActive),
       sessionMemorySummary,
       unresolvedEvents: finalUnresolvedEvents,
       crisisSummaryForTeacher,
@@ -1593,6 +1726,7 @@ export function createApp() {
           (!a.sessionId || a.sessionId === activeSessionId)
       );
       const openSessionAlerts = studentAlerts.filter((a) => a.status !== 'resolved');
+      const resolvedSessionAlerts = studentAlerts.filter((a) => a.status === 'resolved');
 
       const selfReportedMood = VALID_EMOTIONS.has(mood as MoodType) ? (mood as MoodType) : undefined;
       const {
@@ -1622,13 +1756,14 @@ export function createApp() {
           ? sessionDoc!.unresolvedEvents.filter((e: any) => typeof e === 'string')
           : undefined,
         openAlerts: openSessionAlerts,
+        resolvedAlerts: resolvedSessionAlerts,
       });
 
       usageMetrics.successfulRequestsToday += 1;
       usageMetrics.totalPromptTokensToday += promptTokens;
       usageMetrics.totalOutputTokensToday += outputTokens;
 
-      // Real crisis alert persistence when elevated or critical risk is detected (avoid duplicating identical open alerts)
+      // Real crisis alert persistence when elevated or critical risk is detected (avoid duplicating open alerts)
       let crisisAlertId: string | null = null;
       let teacherNotified = false;
 
@@ -1642,11 +1777,13 @@ export function createApp() {
           output.riskLevel === 'critical' &&
           existingOpenAlert &&
           existingOpenAlert.severity !== 'critical';
-        const exactSameExcerpt =
-          existingOpenAlert &&
-          String(existingOpenAlert.triggerExcerpt || '').trim() === message.trim().slice(0, 500);
+        const newDistinctCrisisCategory =
+          Boolean(existingOpenAlert) &&
+          existingOpenAlert!.situationCategory !== output.situationCategory &&
+          HIGH_RISK_CATEGORIES.has(output.situationCategory) &&
+          output.hasNewOrOngoingRiskEvidence;
 
-        if (existingOpenAlert && !escalatedToCritical && (!output.hasContradictionOrFollowUp || exactSameExcerpt)) {
+        if (existingOpenAlert && !escalatedToCritical && !newDistinctCrisisCategory) {
           crisisAlertId = String(existingOpenAlert.id || '');
           teacherNotified = true;
         } else if (classId) {

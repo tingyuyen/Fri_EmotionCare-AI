@@ -3,7 +3,6 @@ import { useApp } from '../../context/AppContext';
 import { User, MoodType, MOOD_DEFINITIONS, SITUATION_LABELS } from '../../types';
 import { CareNoteModal } from './CareNoteModal';
 import { StudentDetailModal } from './StudentDetailModal';
-import { StudentAIChatViewer } from './StudentAIChatViewer';
 import {
   Users,
   AlertTriangle,
@@ -16,11 +15,14 @@ import {
   PlusCircle,
   FileDown,
   ShieldAlert,
-  MessageSquare,
-  BarChart3,
   BellRing,
   CheckCheck,
   Info,
+  MessageSquare,
+  X,
+  History,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 
 export const TeacherDashboard: React.FC = () => {
@@ -30,11 +32,12 @@ export const TeacherDashboard: React.FC = () => {
     moodLogs,
     crisisAlerts,
     acknowledgeCrisisAlert,
+    getStudentChatMessages,
+    lastSyncError,
+    clearSyncError,
     todayDate,
     currentUser,
   } = useApp();
-
-  const [teacherTab, setTeacherTab] = useState<'overview' | 'chat_viewer'>('overview');
 
   const isTeacherLocked = currentUser?.role === 'teacher';
   const [selectedClassId, setSelectedClassId] = useState<string>(
@@ -53,10 +56,41 @@ export const TeacherDashboard: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterStatus, setFilterStatus] = useState<'all' | 'checked' | 'unchecked' | 'alert'>('all');
   const [activeStudentForDetail, setActiveStudentForDetail] = useState<User | null>(null);
+  const [detailInitialTab, setDetailInitialTab] = useState<'all' | 'overview' | 'chat'>('all');
   const [activeStudentForCareNote, setActiveStudentForCareNote] = useState<User | null>(null);
   const [showExportSuccess, setShowExportSuccess] = useState(false);
   const [alertActionError, setAlertActionError] = useState<string | null>(null);
   const [processingAlertId, setProcessingAlertId] = useState<string | null>(null);
+  const [showResolvedHistory, setShowResolvedHistory] = useState(false);
+
+  const openStudentDetail = (student: User, tab: 'all' | 'overview' | 'chat' = 'all') => {
+    setDetailInitialTab(tab);
+    setActiveStudentForDetail(student);
+  };
+
+  const openStudentDetailById = (
+    studentId: string,
+    studentName: string,
+    tab: 'all' | 'overview' | 'chat' = 'chat'
+  ) => {
+    const matched = users.find((u) => u.id === studentId);
+    if (matched) {
+      openStudentDetail(matched, tab);
+      return;
+    }
+    openStudentDetail(
+      {
+        id: studentId,
+        name: studentName || '班級學生',
+        email: '',
+        role: 'student',
+        classId: selectedClassId,
+        className: currentClass?.name || '',
+        avatar: '🧒',
+      },
+      tab
+    );
+  };
 
   if (!currentUser) return null;
 
@@ -87,6 +121,7 @@ export const TeacherDashboard: React.FC = () => {
     (a) => !selectedClassId || a.classId === selectedClassId
   );
   const openCrisisAlerts = classCrisisAlerts.filter((a) => a.status !== 'resolved');
+  const resolvedCrisisAlerts = classCrisisAlerts.filter((a) => a.status === 'resolved');
 
   const handleAlertUpdate = async (alertId: string, status: 'acknowledged' | 'resolved') => {
     setProcessingAlertId(alertId);
@@ -226,6 +261,23 @@ export const TeacherDashboard: React.FC = () => {
         </div>
       </div>
 
+      {lastSyncError && (
+        <div className="p-3.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl text-xs font-semibold flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>{lastSyncError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={clearSyncError}
+            className="p-1 text-amber-600 hover:text-amber-800 rounded-lg"
+            title="關閉提示"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {showExportSuccess && (
         <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-2xl text-xs font-bold flex items-center gap-2">
           <CheckCircle className="w-4 h-4 text-emerald-600" />
@@ -296,7 +348,14 @@ export const TeacherDashboard: React.FC = () => {
                     </p>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => openStudentDetailById(alert.studentId, alert.studentName, 'chat')}
+                      className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold transition-colors"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" /> 查看對話與摘要
+                    </button>
                     {!isAcknowledged && (
                       <button
                         type="button"
@@ -323,38 +382,92 @@ export const TeacherDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Teacher Subtab Navigation */}
-      <div className="flex items-center gap-2 bg-white/80 backdrop-blur-md p-1.5 rounded-2xl border border-teal-100 shadow-2xs">
-        <button
-          type="button"
-          onClick={() => setTeacherTab('overview')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all ${
-            teacherTab === 'overview'
-              ? 'bg-teal-600 text-white shadow-xs shadow-teal-600/20'
-              : 'text-slate-600 hover:text-teal-700 hover:bg-teal-50/60'
-          }`}
-        >
-          <BarChart3 className="w-4 h-4" />
-          班級情緒統計與名冊
-        </button>
-        <button
-          type="button"
-          onClick={() => setTeacherTab('chat_viewer')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all ${
-            teacherTab === 'chat_viewer'
-              ? 'bg-teal-600 text-white shadow-xs shadow-teal-600/20'
-              : 'text-slate-600 hover:text-teal-700 hover:bg-teal-50/60'
-          }`}
-        >
-          <MessageSquare className="w-4 h-4" />
-          學生 AI 對話紀錄查閱
-        </button>
-      </div>
+      {/* Resolved Crisis Alerts Historical Archive (Teacher-only, kept after resolution) */}
+      {resolvedCrisisAlerts.length > 0 && (
+        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-2xs overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setShowResolvedHistory((prev) => !prev)}
+            className="w-full px-5 py-3.5 flex items-center justify-between text-left hover:bg-slate-50/80 transition-colors"
+          >
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <History className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span className="text-xs sm:text-sm font-bold text-slate-800">
+                已處理結案通報歷史紀錄 ({resolvedCrisisAlerts.length} 筆)
+              </span>
+              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                已從待處理清單移除・僅留存輔導備查
+              </span>
+            </div>
+            <span className="inline-flex items-center gap-1 text-xs font-bold text-slate-500">
+              {showResolvedHistory ? (
+                <>
+                  收合 <ChevronUp className="w-4 h-4" />
+                </>
+              ) : (
+                <>
+                  展開檢視 <ChevronDown className="w-4 h-4" />
+                </>
+              )}
+            </span>
+          </button>
 
-      {teacherTab === 'overview' ? (
-        <>
-          {/* Metric KPI Cards Grid */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          {showResolvedHistory && (
+            <div className="px-5 pb-5 pt-2 border-t border-slate-100 space-y-2.5 bg-slate-50/40">
+              {resolvedCrisisAlerts.map((alert) => {
+                const isCritical = alert.severity === 'critical';
+                return (
+                  <div
+                    key={alert.id}
+                    className="bg-white p-3.5 rounded-2xl border border-slate-200/80 flex flex-col md:flex-row md:items-center justify-between gap-3"
+                  >
+                    <div className="space-y-1 flex-1 text-xs">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                          ✅ 已處理結案
+                        </span>
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                            isCritical
+                              ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                              : 'bg-amber-50 text-amber-800 border border-amber-200'
+                          }`}
+                        >
+                          {isCritical ? '原緊急危機' : '原高度關注'}
+                        </span>
+                        <span className="font-bold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700">
+                          {SITUATION_LABELS[alert.situationCategory] || alert.situationCategory}
+                        </span>
+                        <span className="font-extrabold text-slate-800">{alert.studentName}</span>
+                        <span className="text-[11px] text-slate-400 font-mono">
+                          通報時間：{alert.createdAt}
+                        </span>
+                      </div>
+                      <p className="text-slate-600">
+                        <strong className="text-slate-700">當時節錄：</strong>「{alert.triggerExcerpt}」
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        結案人員：<strong>{alert.acknowledgedByName || '導師'}</strong> · 結案時間：
+                        <span className="font-mono">{alert.acknowledgedAt || '-'}</span>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openStudentDetailById(alert.studentId, alert.studentName, 'chat')}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-xs font-bold shrink-0 transition-colors"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" /> 查看對話與摘要
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Metric KPI Cards Grid */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white p-5 rounded-3xl border border-teal-100 shadow-2xs">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-slate-500">今日心情簽到率</span>
@@ -487,6 +600,7 @@ export const TeacherDashboard: React.FC = () => {
                 {alertStudents.map((student) => {
                   const log = todayLogMap.get(student.id)!;
                   const meta = MOOD_DEFINITIONS[log.mood];
+                  const chatMsgs = getStudentChatMessages(student.id).messages;
                   return (
                     <div
                       key={student.id}
@@ -515,21 +629,35 @@ export const TeacherDashboard: React.FC = () => {
                         )}
                       </div>
 
-                      <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between">
+                      <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
                         <button
                           type="button"
-                          onClick={() => setActiveStudentForDetail(student)}
-                          className="text-xs font-semibold text-slate-600 hover:text-teal-700 flex items-center gap-1"
+                          onClick={() => openStudentDetail(student, 'chat')}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold shadow-xs transition-colors whitespace-nowrap"
+                          title="查看學生 AI 歷史對話紀錄"
                         >
-                          <Eye className="w-3.5 h-3.5" /> 查看詳情
+                          <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                          <span>查看對話紀錄</span>
+                          <span className="px-1.5 py-0.5 rounded-full bg-white/20 text-white text-[10px] font-extrabold leading-none">
+                            {chatMsgs.length} 筆
+                          </span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setActiveStudentForCareNote(student)}
-                          className="text-xs font-bold text-amber-700 hover:text-amber-800 bg-amber-50 hover:bg-amber-100 px-2.5 py-1 rounded-lg border border-amber-200 transition-colors flex items-center gap-1"
-                        >
-                          <PlusCircle className="w-3.5 h-3.5" /> 記關懷筆記
-                        </button>
+                        <div className="flex items-center gap-2 ml-auto">
+                          <button
+                            type="button"
+                            onClick={() => openStudentDetail(student, 'all')}
+                            className="text-xs font-semibold text-slate-600 hover:text-teal-700 flex items-center gap-1"
+                          >
+                            <Eye className="w-3.5 h-3.5" /> 查看詳情
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setActiveStudentForCareNote(student)}
+                            className="text-xs font-bold text-amber-700 hover:text-amber-800 bg-amber-50 hover:bg-amber-100 px-2.5 py-1 rounded-lg border border-amber-200 transition-colors flex items-center gap-1"
+                          >
+                            <PlusCircle className="w-3.5 h-3.5" /> 記關懷筆記
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
@@ -546,7 +674,7 @@ export const TeacherDashboard: React.FC = () => {
                   {currentClass?.name || '本班'} 學生全體簽到名冊
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  依座號順序排列，點擊任一同學可檢視歷史心情報告
+                  依座號順序排列，點擊任一同學可檢視歷史心情報告、AI 對話紀錄與生成關懷摘要
                 </p>
               </div>
 
@@ -612,6 +740,7 @@ export const TeacherDashboard: React.FC = () => {
                     <th className="py-3 px-3">今日心情狀態</th>
                     <th className="py-3 px-3">溫度計分數</th>
                     <th className="py-3 px-3">自述心情筆記</th>
+                    <th className="py-3 px-3">AI 對話紀錄</th>
                     <th className="py-3 px-3">簽到時間</th>
                     <th className="py-3 px-3 text-right">操作</th>
                   </tr>
@@ -619,7 +748,7 @@ export const TeacherDashboard: React.FC = () => {
                 <tbody className="divide-y divide-slate-100">
                   {filteredStudents.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-10 text-center text-slate-400">
+                      <td colSpan={8} className="py-10 text-center text-slate-400">
                         此班級目前無符合條件之學生資料
                       </td>
                     </tr>
@@ -627,12 +756,16 @@ export const TeacherDashboard: React.FC = () => {
                     filteredStudents.map((student) => {
                       const log = todayLogMap.get(student.id);
                       const meta = log ? MOOD_DEFINITIONS[log.mood] : null;
+                      const chatMsgs = getStudentChatMessages(student.id).messages;
+                      const hasChatRisk = chatMsgs.some(
+                        (m) => m.riskLevel === 'elevated' || m.riskLevel === 'critical'
+                      );
 
                       return (
                         <tr
                           key={student.id}
                           className="hover:bg-slate-50/80 transition-colors cursor-pointer group"
-                          onClick={() => setActiveStudentForDetail(student)}
+                          onClick={() => openStudentDetail(student, 'all')}
                         >
                           <td className="py-3 px-3 font-mono font-bold text-slate-500">
                             {student.studentNumber || '01'}
@@ -684,6 +817,22 @@ export const TeacherDashboard: React.FC = () => {
                               <span className="text-slate-300">無備註</span>
                             )}
                           </td>
+                          <td className="py-3 px-3">
+                            {chatMsgs.length > 0 ? (
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold border ${
+                                  hasChatRisk
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                    : 'bg-teal-50 text-teal-800 border-teal-200'
+                                }`}
+                              >
+                                <MessageSquare className="w-3 h-3" />
+                                {chatMsgs.length} 則
+                              </span>
+                            ) : (
+                              <span className="text-slate-300 text-[11px]">尚無對話</span>
+                            )}
+                          </td>
                           <td className="py-3 px-3 text-slate-400 text-[11px]">
                             {log?.createdAt ? log.createdAt.split(' ')[1] : '-'}
                           </td>
@@ -691,9 +840,21 @@ export const TeacherDashboard: React.FC = () => {
                             <div className="flex items-center justify-end gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => setActiveStudentForDetail(student)}
+                                onClick={() => openStudentDetail(student, 'chat')}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
+                                title="查看學生 AI 歷史對話紀錄與生成摘要"
+                              >
+                                <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                                <span>查看對話紀錄</span>
+                                <span className="px-1.5 py-0.5 rounded-full bg-white/20 text-white text-[10px] font-extrabold leading-none">
+                                  {chatMsgs.length} 筆
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openStudentDetail(student, 'all')}
                                 className="p-1.5 text-slate-500 hover:text-teal-700 hover:bg-slate-100 rounded-lg transition-colors"
-                                title="查看個人情緒紀錄"
+                                title="查看個人完整情緒與 AI 對話紀錄"
                               >
                                 <Eye className="w-4 h-4" />
                               </button>
@@ -715,16 +876,13 @@ export const TeacherDashboard: React.FC = () => {
               </table>
             </div>
           </div>
-        </>
-      ) : (
-        <StudentAIChatViewer selectedClassId={selectedClassId} />
-      )}
 
       <StudentDetailModal
         isOpen={Boolean(activeStudentForDetail)}
         onClose={() => setActiveStudentForDetail(null)}
         student={activeStudentForDetail}
         onOpenCareNote={(student) => setActiveStudentForCareNote(student)}
+        initialTab={detailInitialTab}
       />
 
       <CareNoteModal

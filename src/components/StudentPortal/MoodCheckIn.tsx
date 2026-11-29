@@ -5,7 +5,6 @@ import confetti from 'canvas-confetti';
 import {
   Sparkles,
   CheckCircle2,
-  Heart,
   MessageSquare,
   Sun,
   CloudRain,
@@ -30,10 +29,9 @@ const CONTEXT_TAGS = [
 
 interface MoodCheckInProps {
   onGoToChat: () => void;
-  onOpenBreathing: () => void;
 }
 
-export const MoodCheckIn: React.FC<MoodCheckInProps> = ({ onGoToChat, onOpenBreathing }) => {
+export const MoodCheckIn: React.FC<MoodCheckInProps> = ({ onGoToChat }) => {
   const { currentUser, moodLogs, todayDate, addMoodLog } = useApp();
 
   const todayLog = currentUser
@@ -163,14 +161,6 @@ export const MoodCheckIn: React.FC<MoodCheckInProps> = ({ onGoToChat, onOpenBrea
               <MessageSquare className="w-4 h-4" />
               跟心心聊聊
               <ArrowRight className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={onOpenBreathing}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-3 rounded-2xl bg-sky-50 hover:bg-sky-100 text-sky-800 font-semibold text-sm border border-sky-200 transition-colors"
-            >
-              <Heart className="w-4 h-4 text-sky-500" />
-              做個深呼吸舒緩操
             </button>
             <button
               type="button"

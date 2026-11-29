@@ -476,7 +476,7 @@ export const AuthGate: React.FC = () => {
 
               <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600 leading-relaxed">
                 {selectedRole === 'teacher'
-                  ? '註冊為老師端後，您可以查看負責班級學生的心情紀錄與 AI 對話內容；如需修改或刪除現有學生／教師帳號，僅限管理員操作。'
+                  ? '註冊為老師端後，您可以查看負責班級學生的心情紀錄與 AI 對話內容；「校園使用者與帳號權限管理」（含新增、修改或刪除學生／教師帳號）僅限管理員端操作。'
                   : '註冊為學生端後，您可以進行每日心情簽到並與心心 AI 聊天；依校園關懷政策，授權導師與管理員可查閱您的 AI 對話內容。'}
               </div>
 

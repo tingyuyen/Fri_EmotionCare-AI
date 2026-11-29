@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { useApp, AdminMutationResult } from '../../context/AppContext';
-import { User, AiUsageSummary } from '../../types';
+import { User, AiUsageSummary, SITUATION_LABELS } from '../../types';
 import { LEGACY_PRESET_USER_IDS } from '../../data/mockData';
-import { StudentAIChatViewer } from '../TeacherPortal/StudentAIChatViewer';
+import { StudentDetailModal } from '../TeacherPortal/StudentDetailModal';
+import { CareNoteModal } from '../TeacherPortal/CareNoteModal';
 import {
   Users,
   GraduationCap,
@@ -26,6 +27,11 @@ import {
   Activity,
   Link2,
   MessageSquare,
+  BellRing,
+  CheckCheck,
+  History,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 
 export const AdminDashboard: React.FC = () => {
@@ -33,6 +39,11 @@ export const AdminDashboard: React.FC = () => {
     currentUser,
     classes,
     users,
+    crisisAlerts,
+    acknowledgeCrisisAlert,
+    getStudentChatMessages,
+    lastSyncError,
+    clearSyncError,
     addClass,
     addUser,
     updateUser,
@@ -44,8 +55,7 @@ export const AdminDashboard: React.FC = () => {
     cleanupLegacyPresetUsers,
   } = useApp();
 
-  const [activeTab, setActiveTab] = useState<'users' | 'chat_viewer' | 'classes' | 'ai_monitor'>('users');
-  const [adminChatClassFilter, setAdminChatClassFilter] = useState<string>('all');
+  const [activeTab, setActiveTab] = useState<'users' | 'classes' | 'ai_monitor'>('users');
   const [userCategory, setUserCategory] = useState<'all' | 'student' | 'teacher' | 'admin'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedClassFilter, setSelectedClassFilter] = useState<string>('all');
@@ -57,6 +67,12 @@ export const AdminDashboard: React.FC = () => {
   const [editingUser, setEditingUser] = useState<User | null>(null);
   const [deletingUser, setDeletingUser] = useState<User | null>(null);
   const [activatingUser, setActivatingUser] = useState<User | null>(null);
+  const [activeStudentForDetail, setActiveStudentForDetail] = useState<User | null>(null);
+  const [detailInitialTab, setDetailInitialTab] = useState<'all' | 'overview' | 'chat'>('all');
+  const [activeStudentForCareNote, setActiveStudentForCareNote] = useState<User | null>(null);
+  const [processingAlertId, setProcessingAlertId] = useState<string | null>(null);
+  const [alertActionError, setAlertActionError] = useState<string | null>(null);
+  const [showResolvedHistory, setShowResolvedHistory] = useState(false);
 
   // Explicit Admin SDK unconfigured pre-registration fallback dialog
   const [pendingPreRegPayload, setPendingPreRegPayload] = useState<{
@@ -212,10 +228,10 @@ export const AdminDashboard: React.FC = () => {
     }
   };
 
-  // Student creation
+  // Student creation (Admin only)
   const handleCreateStudent = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!studentForm.name.trim() || submitting) return;
+    if (currentUser?.role !== 'admin' || !studentForm.name.trim() || submitting) return;
 
     const assignedClass = classes.find((c) => c.id === studentForm.classId);
     const emailToUse = studentForm.email.trim()
@@ -264,10 +280,10 @@ export const AdminDashboard: React.FC = () => {
     }
   };
 
-  // Teacher creation
+  // Teacher creation (Admin only)
   const handleCreateTeacher = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!teacherForm.name.trim() || !teacherForm.email.trim() || submitting) return;
+    if (currentUser?.role !== 'admin' || !teacherForm.name.trim() || !teacherForm.email.trim() || submitting) return;
 
     const assignedClass =
       teacherForm.classId === 'none' || !teacherForm.classId
@@ -455,13 +471,59 @@ export const AdminDashboard: React.FC = () => {
   const disabledUsersCount = users.filter((u) => u.status === 'disabled').length;
 
   const legacyUsersPresent = users.filter((u) => LEGACY_PRESET_USER_IDS.includes(u.id));
+  const openCrisisAlerts = crisisAlerts.filter((a) => a.status !== 'resolved');
+  const resolvedCrisisAlerts = crisisAlerts.filter((a) => a.status === 'resolved');
 
-  if (currentUser?.role !== 'admin') {
+  const openStudentDetail = (student: User, tab: 'all' | 'overview' | 'chat' = 'all') => {
+    setDetailInitialTab(tab);
+    setActiveStudentForDetail(student);
+  };
+
+  const openStudentDetailById = (
+    studentId: string,
+    studentName: string,
+    classId: string,
+    className: string,
+    tab: 'all' | 'overview' | 'chat' = 'chat'
+  ) => {
+    const matched = users.find((u) => u.id === studentId);
+    if (matched) {
+      openStudentDetail(matched, tab);
+      return;
+    }
+    openStudentDetail(
+      {
+        id: studentId,
+        name: studentName || '學生',
+        email: '',
+        role: 'student',
+        classId,
+        className,
+        avatar: '🧒',
+      },
+      tab
+    );
+  };
+
+  const handleAlertUpdate = async (alertId: string, status: 'acknowledged' | 'resolved') => {
+    setProcessingAlertId(alertId);
+    setAlertActionError(null);
+    try {
+      await acknowledgeCrisisAlert(alertId, status);
+    } catch (err: any) {
+      setAlertActionError(err?.message || '更新危機通報狀態失敗，請稍後再試。');
+    } finally {
+      setProcessingAlertId(null);
+    }
+  };
+
+  const isAdmin = currentUser?.role === 'admin';
+  if (!isAdmin) {
     return null;
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* Toast Notification */}
       {toast && (
         <div
@@ -482,61 +544,311 @@ export const AdminDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Top Admin Summary Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white p-5 rounded-3xl border border-teal-100 shadow-2xs">
-          <span className="text-xs font-bold text-slate-500">全校班級數</span>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-3xl font-black text-slate-800">{classes.length}</span>
-            <span className="text-xs text-slate-500">個班級</span>
+      {lastSyncError && (
+        <div className="p-3.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl text-xs font-semibold flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>{lastSyncError}</span>
           </div>
-          <div className="flex items-center gap-1 text-[11px] text-teal-700 mt-2 font-medium">
-            <Layers className="w-3.5 h-3.5" /> 涵蓋 1-6 年級
+          <button
+            type="button"
+            onClick={clearSyncError}
+            className="p-1 text-amber-600 hover:text-amber-800 rounded-lg"
+            title="關閉提示"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Top Admin Summary Cards (Compact) */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+        <div className="bg-white px-3 py-2.5 sm:px-3.5 sm:py-2.5 rounded-2xl border border-teal-100 shadow-2xs flex flex-col justify-between min-w-0">
+          <div className="flex items-baseline justify-between gap-1.5">
+            <span className="text-[11px] font-bold text-slate-500 truncate">全校班級數</span>
+            <div className="flex items-baseline gap-1 shrink-0">
+              <span className="text-lg sm:text-xl font-black text-slate-800 leading-none">
+                {classes.length}
+              </span>
+              <span className="text-[10px] sm:text-[11px] text-slate-500">個班級</span>
+            </div>
+          </div>
+          <div className="flex items-center gap-1 text-[10px] sm:text-[11px] text-teal-700 mt-1 font-medium truncate">
+            <Layers className="w-3 h-3 shrink-0" />
+            <span className="truncate">涵蓋 1-6 年級</span>
           </div>
         </div>
 
-        <div className="bg-white p-5 rounded-3xl border border-teal-100 shadow-2xs">
-          <span className="text-xs font-bold text-slate-500">學生總數</span>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-3xl font-black text-teal-600">{studentsCount}</span>
-            <span className="text-xs text-slate-500">位同學</span>
+        <div className="bg-white px-3 py-2.5 sm:px-3.5 sm:py-2.5 rounded-2xl border border-teal-100 shadow-2xs flex flex-col justify-between min-w-0">
+          <div className="flex items-baseline justify-between gap-1.5">
+            <span className="text-[11px] font-bold text-slate-500 truncate">學生總數</span>
+            <div className="flex items-baseline gap-1 shrink-0">
+              <span className="text-lg sm:text-xl font-black text-teal-600 leading-none">
+                {studentsCount}
+              </span>
+              <span className="text-[10px] sm:text-[11px] text-slate-500">位同學</span>
+            </div>
           </div>
-          <div className="flex items-center gap-1 text-[11px] text-slate-400 mt-2">
-            <GraduationCap className="w-3.5 h-3.5 text-teal-500" />
-            <span>雲端 Firestore 即時同步中</span>
+          <div className="flex items-center gap-1 text-[10px] sm:text-[11px] text-slate-400 mt-1 truncate">
+            <GraduationCap className="w-3 h-3 text-teal-500 shrink-0" />
+            <span className="truncate">雲端 Firestore 即時同步中</span>
           </div>
         </div>
 
-        <div className="bg-white p-5 rounded-3xl border border-teal-100 shadow-2xs">
-          <span className="text-xs font-bold text-slate-500">教師與導師人數</span>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-3xl font-black text-sky-600">{teachersCount}</span>
-            <span className="text-xs text-slate-500">位教師</span>
+        <div className="bg-white px-3 py-2.5 sm:px-3.5 sm:py-2.5 rounded-2xl border border-teal-100 shadow-2xs flex flex-col justify-between min-w-0">
+          <div className="flex items-baseline justify-between gap-1.5">
+            <span className="text-[11px] font-bold text-slate-500 truncate">教師與導師人數</span>
+            <div className="flex items-baseline gap-1 shrink-0">
+              <span className="text-lg sm:text-xl font-black text-sky-600 leading-none">
+                {teachersCount}
+              </span>
+              <span className="text-[10px] sm:text-[11px] text-slate-500">位教師</span>
+            </div>
           </div>
-          <div className="flex items-center gap-1 text-[11px] mt-2">
+          <div className="flex items-center gap-1 text-[10px] sm:text-[11px] mt-1 min-w-0">
             {unactivatedTeachersCount > 0 ? (
-              <span className="text-amber-600 font-bold flex items-center gap-1">
-                <AlertTriangle className="w-3.5 h-3.5" /> {unactivatedTeachersCount} 位待安全啟用
+              <span className="text-amber-600 font-bold flex items-center gap-1 truncate">
+                <AlertTriangle className="w-3 h-3 shrink-0" />
+                <span className="truncate">{unactivatedTeachersCount} 位待安全啟用</span>
               </span>
             ) : (
-              <span className="text-sky-600 font-medium flex items-center gap-1">
-                <ShieldCheck className="w-3.5 h-3.5" /> 帳號皆已完成密碼設定
+              <span className="text-sky-600 font-medium flex items-center gap-1 truncate">
+                <ShieldCheck className="w-3 h-3 shrink-0" />
+                <span className="truncate">帳號皆已完成密碼設定</span>
               </span>
             )}
           </div>
         </div>
 
-        <div className="bg-white p-5 rounded-3xl border border-teal-100 shadow-2xs">
-          <span className="text-xs font-bold text-slate-500">帳號停用管理</span>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-3xl font-black text-slate-800">{disabledUsersCount}</span>
-            <span className="text-xs text-slate-500">組已停用帳號</span>
+        <div className="bg-white px-3 py-2.5 sm:px-3.5 sm:py-2.5 rounded-2xl border border-teal-100 shadow-2xs flex flex-col justify-between min-w-0">
+          <div className="flex items-baseline justify-between gap-1.5">
+            <span className="text-[11px] font-bold text-slate-500 truncate">帳號停用管理</span>
+            <div className="flex items-baseline gap-1 shrink-0">
+              <span className="text-lg sm:text-xl font-black text-slate-800 leading-none">
+                {disabledUsersCount}
+              </span>
+              <span className="text-[10px] sm:text-[11px] text-slate-500">組已停用帳號</span>
+            </div>
           </div>
-          <div className="flex items-center gap-1 text-[11px] text-purple-700 mt-2 font-medium">
-            <ShieldCheck className="w-3.5 h-3.5" /> 停用帳號自動阻斷登入與 API
+          <div className="flex items-center gap-1 text-[10px] sm:text-[11px] text-purple-700 mt-1 font-medium truncate">
+            <ShieldCheck className="w-3 h-3 shrink-0" />
+            <span className="truncate">停用帳號自動阻斷登入與 API</span>
           </div>
         </div>
       </div>
+
+      {/* Real-time School-Wide Crisis Alerts Panel (Admin & Teacher only) */}
+      {openCrisisAlerts.length > 0 && (
+        <div className="bg-rose-50 border-2 border-rose-300 rounded-3xl p-5 sm:p-6 shadow-sm space-y-4">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div className="flex items-center gap-2">
+              <BellRing className="w-5 h-5 text-rose-600 animate-bounce" />
+              <h3 className="font-black text-rose-900 text-sm sm:text-base">
+                全校即時校園安全與高風險 AI 對話通報 ({openCrisisAlerts.length} 件待處理)
+              </h3>
+            </div>
+            <span className="text-[11px] font-bold text-rose-700 bg-white px-2.5 py-1 rounded-full border border-rose-200">
+              僅管理員端與責任導師端可見・學生端不顯示通報標籤
+            </span>
+          </div>
+
+          {alertActionError && (
+            <div className="p-2.5 rounded-xl bg-white border border-rose-300 text-xs text-rose-700 font-bold">
+              {alertActionError}
+            </div>
+          )}
+
+          <div className="space-y-3">
+            {openCrisisAlerts.map((alert) => {
+              const isCritical = alert.severity === 'critical';
+              const isAcknowledged = alert.status === 'acknowledged';
+              return (
+                <div
+                  key={alert.id}
+                  className="bg-white p-4 rounded-2xl border border-rose-200 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                >
+                  <div className="space-y-1.5 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span
+                        className={`text-[11px] font-black px-2.5 py-0.5 rounded-full ${
+                          isCritical
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-amber-100 text-amber-900 border border-amber-300'
+                        }`}
+                      >
+                        {isCritical ? '🔴 緊急危機通報' : '🟠 高度關注通報'}
+                      </span>
+                      <span className="text-xs font-bold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700">
+                        {SITUATION_LABELS[alert.situationCategory] || alert.situationCategory}
+                      </span>
+                      {alert.className && (
+                        <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-teal-50 text-teal-800 border border-teal-200">
+                          {alert.className}
+                        </span>
+                      )}
+                      <span className="font-extrabold text-sm text-slate-800">
+                        {alert.studentName}
+                      </span>
+                      <span className="text-[11px] text-slate-400 font-mono">{alert.createdAt}</span>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                          isAcknowledged
+                            ? 'bg-sky-100 text-sky-800'
+                            : 'bg-rose-100 text-rose-800'
+                        }`}
+                      >
+                        {isAcknowledged
+                          ? `處理中（${alert.acknowledgedByName || '師長'}已簽收）`
+                          : '待處理（尚未簽收）'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-700">
+                      <strong className="text-rose-800">學生原話節錄：</strong>「{alert.triggerExcerpt}」
+                    </p>
+                    <p className="text-xs text-slate-600 bg-rose-50/60 p-2.5 rounded-xl border border-rose-100">
+                      <strong>處遇提醒：</strong>
+                      {alert.aiSummary}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openStudentDetailById(
+                          alert.studentId,
+                          alert.studentName,
+                          alert.classId,
+                          alert.className || '',
+                          'chat'
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold transition-colors"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" /> 查看對話與摘要
+                    </button>
+                    {!isAcknowledged && (
+                      <button
+                        type="button"
+                        disabled={processingAlertId === alert.id}
+                        onClick={() => handleAlertUpdate(alert.id, 'acknowledged')}
+                        className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white text-xs font-bold transition-colors"
+                      >
+                        確認已知悉
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={processingAlertId === alert.id}
+                      onClick={() => handleAlertUpdate(alert.id, 'resolved')}
+                      className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold transition-colors"
+                    >
+                      <CheckCheck className="w-3.5 h-3.5" /> 標記已處理結案
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Resolved Crisis Alerts Historical Archive (Admin-only, kept after resolution) */}
+      {resolvedCrisisAlerts.length > 0 && (
+        <div className="bg-white rounded-3xl border border-slate-200/90 shadow-2xs overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setShowResolvedHistory((prev) => !prev)}
+            className="w-full px-5 py-3.5 flex items-center justify-between text-left hover:bg-slate-50/80 transition-colors"
+          >
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <History className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span className="text-xs sm:text-sm font-bold text-slate-800">
+                全校已處理結案通報歷史紀錄 ({resolvedCrisisAlerts.length} 筆)
+              </span>
+              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                已從待處理清單移除・保留完整結案歷程
+              </span>
+            </div>
+            <span className="inline-flex items-center gap-1 text-xs font-bold text-slate-500">
+              {showResolvedHistory ? (
+                <>
+                  收合 <ChevronUp className="w-4 h-4" />
+                </>
+              ) : (
+                <>
+                  展開檢視 <ChevronDown className="w-4 h-4" />
+                </>
+              )}
+            </span>
+          </button>
+
+          {showResolvedHistory && (
+            <div className="px-5 pb-5 pt-2 border-t border-slate-100 space-y-2.5 bg-slate-50/40">
+              {resolvedCrisisAlerts.map((alert) => {
+                const isCritical = alert.severity === 'critical';
+                return (
+                  <div
+                    key={alert.id}
+                    className="bg-white p-3.5 rounded-2xl border border-slate-200/80 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                  >
+                    <div className="space-y-1 flex-1 text-xs">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                          ✅ 已處理結案
+                        </span>
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                            isCritical
+                              ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                              : 'bg-amber-50 text-amber-800 border border-amber-200'
+                          }`}
+                        >
+                          {isCritical ? '原緊急危機' : '原高度關注'}
+                        </span>
+                        <span className="font-bold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700">
+                          {SITUATION_LABELS[alert.situationCategory] || alert.situationCategory}
+                        </span>
+                        {alert.className && (
+                          <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-teal-50 text-teal-800 border border-teal-200">
+                            {alert.className}
+                          </span>
+                        )}
+                        <span className="font-extrabold text-slate-800">{alert.studentName}</span>
+                        <span className="text-[11px] text-slate-400 font-mono">
+                          通報時間：{alert.createdAt}
+                        </span>
+                      </div>
+                      <p className="text-slate-600">
+                        <strong className="text-slate-700">當時節錄：</strong>「{alert.triggerExcerpt}」
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        結案人員：<strong>{alert.acknowledgedByName || '師長'}</strong> · 結案時間：
+                        <span className="font-mono">{alert.acknowledgedAt || '-'}</span>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openStudentDetailById(
+                          alert.studentId,
+                          alert.studentName,
+                          alert.classId,
+                          alert.className || '',
+                          'chat'
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-xs font-bold shrink-0 transition-colors"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" /> 查看對話與摘要
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Admin Tabs */}
       <div className="flex items-center gap-2 bg-white/80 backdrop-blur-md p-2 rounded-2xl border border-teal-100 shadow-2xs overflow-x-auto no-scrollbar">
@@ -550,17 +862,6 @@ export const AdminDashboard: React.FC = () => {
           }`}
         >
           <Users className="w-4 h-4" /> 使用者管理 ({users.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('chat_viewer')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all shrink-0 ${
-            activeTab === 'chat_viewer'
-              ? 'bg-teal-600 text-white shadow-xs shadow-teal-600/20'
-              : 'text-slate-600 hover:text-teal-700 hover:bg-teal-50/60'
-          }`}
-        >
-          <MessageSquare className="w-4 h-4" /> 學生 AI 對話紀錄
         </button>
         <button
           type="button"
@@ -598,22 +899,24 @@ export const AdminDashboard: React.FC = () => {
                 透過受保護的後端 API 與 Firebase Authentication / Firestore 同步管理帳號生命週期。
               </p>
             </div>
-            <div className="flex items-center gap-2 shrink-0 flex-wrap">
-              <button
-                type="button"
-                onClick={() => setShowAddStudentModal(true)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-xs transition-all hover:scale-[1.02]"
-              >
-                <Plus className="w-3.5 h-3.5" /> 新增學生帳號
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowAddTeacherModal(true)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-xs transition-all hover:scale-[1.02]"
-              >
-                <Plus className="w-3.5 h-3.5" /> 新增教師帳號
-              </button>
-            </div>
+            {isAdmin && (
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setShowAddStudentModal(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-xs transition-all hover:scale-[1.02]"
+                >
+                  <Plus className="w-3.5 h-3.5" /> 新增學生帳號
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAddTeacherModal(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-xs transition-all hover:scale-[1.02]"
+                >
+                  <Plus className="w-3.5 h-3.5" /> 新增教師帳號
+                </button>
+              </div>
+            )}
           </div>
 
           {legacyUsersPresent.length > 0 && (
@@ -777,13 +1080,19 @@ export const AdminDashboard: React.FC = () => {
                     const isTeacherNeedsActivation =
                       user.role === 'teacher' && (user.needsActivation || user.passwordSet === false);
                     const isSelf = currentUser?.id === user.id;
+                    const isStudent = user.role === 'student';
+                    const studentChatMsgs = isStudent ? getStudentChatMessages(user.id).messages : [];
+                    const hasChatRisk = studentChatMsgs.some(
+                      (m) => m.riskLevel === 'elevated' || m.riskLevel === 'critical'
+                    );
 
                     return (
                       <tr
                         key={user.id}
+                        onClick={isStudent ? () => openStudentDetail(user, 'all') : undefined}
                         className={`hover:bg-slate-50/80 transition-colors ${
-                          isUserDisabled ? 'bg-slate-50/50 opacity-75' : ''
-                        }`}
+                          isStudent ? 'cursor-pointer group' : ''
+                        } ${isUserDisabled ? 'bg-slate-50/50 opacity-75' : ''}`}
                       >
                         <td className="py-3 px-3">
                           <div className="flex items-center gap-2.5">
@@ -791,7 +1100,7 @@ export const AdminDashboard: React.FC = () => {
                               {user.avatar || '👤'}
                             </span>
                             <div>
-                              <div className="font-bold text-slate-800 flex items-center gap-1.5">
+                              <div className="font-bold text-slate-800 flex items-center gap-1.5 group-hover:text-teal-700">
                                 {user.name}
                                 {user.role === 'student' && user.studentNumber && (
                                   <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-teal-50 text-teal-700 border border-teal-200">
@@ -826,13 +1135,31 @@ export const AdminDashboard: React.FC = () => {
 
                         <td className="py-3 px-3">
                           {user.role === 'student' ? (
-                            <div>
-                              <span className="inline-block px-2 py-0.5 rounded-lg bg-teal-50 text-teal-800 font-semibold text-[11px] border border-teal-100">
-                                {user.className || '未分班'}
-                              </span>
-                              {user.grade && (
-                                <span className="text-[10px] text-slate-400 ml-1.5">({user.grade})</span>
-                              )}
+                            <div className="space-y-1">
+                              <div>
+                                <span className="inline-block px-2 py-0.5 rounded-lg bg-teal-50 text-teal-800 font-semibold text-[11px] border border-teal-100">
+                                  {user.className || '未分班'}
+                                </span>
+                                {user.grade && (
+                                  <span className="text-[10px] text-slate-400 ml-1.5">({user.grade})</span>
+                                )}
+                              </div>
+                              <div>
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                    hasChatRisk
+                                      ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                      : studentChatMsgs.length > 0
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                      : 'bg-slate-50 text-slate-400 border-slate-200'
+                                  }`}
+                                >
+                                  <MessageSquare className="w-2.5 h-2.5" />
+                                  {studentChatMsgs.length > 0
+                                    ? `${studentChatMsgs.length} 則 AI 對話`
+                                    : '尚無 AI 對話'}
+                                </span>
+                              </div>
                             </div>
                           ) : user.role === 'teacher' ? (
                             <span className="inline-block px-2 py-0.5 rounded-lg bg-sky-50 text-sky-800 font-semibold text-[11px] border border-sky-100">
@@ -884,8 +1211,35 @@ export const AdminDashboard: React.FC = () => {
                           )}
                         </td>
 
-                        <td className="py-3 px-3 text-right">
+                        <td
+                          className="py-3 px-3 text-right"
+                          onClick={(e) => e.stopPropagation()}
+                        >
                           <div className="flex items-center justify-end gap-1.5">
+                            {isStudent && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => openStudentDetail(user, 'chat')}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
+                                  title="查看學生 AI 歷史對話紀錄與生成摘要"
+                                >
+                                  <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                                  <span>查看對話紀錄</span>
+                                  <span className="px-1.5 py-0.5 rounded-full bg-white/20 text-white text-[10px] font-extrabold leading-none">
+                                    {studentChatMsgs.length} 筆
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openStudentDetail(user, 'all')}
+                                  className="p-1.5 text-slate-500 hover:text-teal-700 hover:bg-teal-50 rounded-lg transition-colors"
+                                  title="查看學生完整情緒與 AI 對話紀錄"
+                                >
+                                  <Eye className="w-4 h-4" />
+                                </button>
+                              </>
+                            )}
                             <button
                               type="button"
                               onClick={() => openEditModal(user)}
@@ -943,37 +1297,7 @@ export const AdminDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Tab 2: Student AI Chat Viewer (Admin School-wide Access) */}
-      {activeTab === 'chat_viewer' && (
-        <div className="space-y-4">
-          <div className="bg-white rounded-3xl p-4 sm:p-5 border border-teal-100 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <h3 className="text-sm sm:text-base font-black text-slate-800">
-                全校學生 AI 對話紀錄篩選（管理員端）
-              </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                依系統授權政策，管理員可查閱全校所有班級學生與心心 AI 的談話內容與稽核日誌。
-              </p>
-            </div>
-            <select
-              value={adminChatClassFilter}
-              onChange={(e) => setAdminChatClassFilter(e.target.value)}
-              className="px-3.5 py-2 rounded-xl bg-slate-100 border border-slate-200 text-xs sm:text-sm font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500"
-            >
-              <option value="all">全校所有班級</option>
-              {classes.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} ({c.grade})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <StudentAIChatViewer selectedClassId={adminChatClassFilter} />
-        </div>
-      )}
-
-      {/* Tab 3: Class Management */}
+      {/* Tab 2: Class Management */}
       {activeTab === 'classes' && (
         <div className="bg-white rounded-3xl p-6 border border-teal-100 shadow-2xs">
           <div className="flex items-center justify-between mb-5">
@@ -1078,6 +1402,34 @@ export const AdminDashboard: React.FC = () => {
                     </span>
                     <span className="text-teal-700 font-semibold">運行正常</span>
                   </div>
+
+                  {studentsInThisClass.length > 0 && (
+                    <div className="mt-3 pt-2.5 border-t border-slate-100 space-y-1.5">
+                      <span className="text-[10px] font-bold text-slate-400 block">
+                        點擊學生快速查閱 AI 對話與摘要：
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {studentsInThisClass.map((s) => {
+                          const chatCount = getStudentChatMessages(s.id).messages.length;
+                          return (
+                            <button
+                              key={s.id}
+                              type="button"
+                              onClick={() => openStudentDetail(s, 'chat')}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-600 border border-blue-200 hover:border-blue-600 text-[11px] font-bold text-blue-700 hover:text-white transition-colors"
+                              title="查看學生 AI 歷史對話紀錄"
+                            >
+                              <MessageSquare className="w-3 h-3 shrink-0" />
+                              <span>{s.name}</span>
+                              <span className="text-[10px] opacity-85 font-extrabold">
+                                ({chatCount} 筆)
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -1193,8 +1545,8 @@ export const AdminDashboard: React.FC = () => {
 
       {/* ================= MODALS ================= */}
 
-      {/* Modal 1: Add Student */}
-      {showAddStudentModal && (
+      {/* Modal 1: Add Student (Admin only) */}
+      {isAdmin && showAddStudentModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 border border-teal-100 shadow-2xl relative">
             <button
@@ -1313,8 +1665,8 @@ export const AdminDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Modal 2: Add Teacher */}
-      {showAddTeacherModal && (
+      {/* Modal 2: Add Teacher (Admin only) */}
+      {isAdmin && showAddTeacherModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in">
           <div className="bg-white rounded-3xl max-w-lg w-full p-6 border border-sky-100 shadow-2xl relative">
             <button
@@ -1792,6 +2144,20 @@ export const AdminDashboard: React.FC = () => {
           </div>
         </div>
       )}
+
+      <StudentDetailModal
+        isOpen={Boolean(activeStudentForDetail)}
+        onClose={() => setActiveStudentForDetail(null)}
+        student={activeStudentForDetail}
+        onOpenCareNote={(student) => setActiveStudentForCareNote(student)}
+        initialTab={detailInitialTab}
+      />
+
+      <CareNoteModal
+        isOpen={Boolean(activeStudentForCareNote)}
+        onClose={() => setActiveStudentForCareNote(null)}
+        student={activeStudentForCareNote}
+      />
     </div>
   );
 };

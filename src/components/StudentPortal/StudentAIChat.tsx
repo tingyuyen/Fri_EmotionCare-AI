@@ -2,21 +2,15 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import {
   Send,
-  Heart,
   ShieldAlert,
   PhoneCall,
   AlertTriangle,
-  CheckCircle2,
   X,
   Info,
   Plus,
   MessageSquare,
 } from 'lucide-react';
-import { MOOD_DEFINITIONS, SITUATION_LABELS } from '../../types';
-
-interface StudentAIChatProps {
-  onOpenBreathing: () => void;
-}
+import { MOOD_DEFINITIONS } from '../../types';
 
 const MAX_MESSAGE_LENGTH = 600;
 
@@ -25,10 +19,9 @@ const QUICK_CHIPS = [
   { label: '💬 想隨便找人聊聊天', text: '心心，我今天下課跟朋友玩躲避球，差點接到超難的球，你想聽嗎？' },
   { label: '📚 作業好多有點不想寫', text: '心心，今天的國語跟數學作業好多喔，寫到有點煩，不想寫了...' },
   { label: '😢 和同學吵架心裡悶悶的', text: '心心，我今天和好朋友吵架了，他都不理我，我覺得有點難過。' },
-  { label: '🌬️ 請帶我做一次深呼吸', text: '心心，我覺得心裡有點緊緊的，你可以陪我做深呼吸嗎？' },
 ];
 
-export const StudentAIChat: React.FC<StudentAIChatProps> = ({ onOpenBreathing }) => {
+export const StudentAIChat: React.FC = () => {
   const {
     currentUser,
     chatSessions,
@@ -114,7 +107,7 @@ export const StudentAIChat: React.FC<StudentAIChatProps> = ({ onOpenBreathing })
           </div>
         </div>
 
-        {/* Safety & Breathing actions */}
+        {/* Safety & Session actions */}
         <div className="flex items-center gap-2">
           <button
             type="button"
@@ -125,13 +118,6 @@ export const StudentAIChat: React.FC<StudentAIChatProps> = ({ onOpenBreathing })
           >
             <Plus className="w-3.5 h-3.5 text-teal-600" />
             <span>新對話</span>
-          </button>
-          <button
-            type="button"
-            onClick={onOpenBreathing}
-            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 bg-sky-50 hover:bg-sky-100 text-sky-800 rounded-xl text-xs font-bold border border-sky-200 transition-colors"
-          >
-            <Heart className="w-3.5 h-3.5 text-sky-500" /> 放鬆深呼吸
           </button>
           <button
             type="button"
@@ -255,14 +241,8 @@ export const StudentAIChat: React.FC<StudentAIChatProps> = ({ onOpenBreathing })
           const isStudent = msg.sender === 'student';
           const isErrorNotice = msg.aiStatus === 'error_notice';
           const isSafetyFallback = msg.aiStatus === 'safety_fallback';
-          const isHighRisk =
+          const showSafetyReminder =
             msg.riskLevel === 'elevated' || msg.riskLevel === 'critical' || isSafetyFallback;
-          const detectedMeta = msg.modelDetectedEmotion
-            ? MOOD_DEFINITIONS[msg.modelDetectedEmotion]
-            : null;
-          const situationLabel = msg.situationCategory
-            ? SITUATION_LABELS[msg.situationCategory]
-            : null;
 
           if (!isStudent && isErrorNotice) {
             return (
@@ -283,14 +263,8 @@ export const StudentAIChat: React.FC<StudentAIChatProps> = ({ onOpenBreathing })
             <div key={msg.id} className="space-y-2">
               <div className={`flex items-end gap-2.5 ${isStudent ? 'justify-end' : 'justify-start'}`}>
                 {!isStudent && (
-                  <div
-                    className={`w-8 h-8 rounded-xl flex items-center justify-center text-base shadow-xs text-white shrink-0 ${
-                      isHighRisk
-                        ? 'bg-gradient-to-tr from-rose-500 to-amber-500'
-                        : 'bg-gradient-to-tr from-teal-400 to-emerald-400'
-                    }`}
-                  >
-                    {isHighRisk ? '🛡️' : '🌱'}
+                  <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-teal-400 to-emerald-400 flex items-center justify-center text-base shadow-xs text-white shrink-0">
+                    🌱
                   </div>
                 )}
 
@@ -298,37 +272,9 @@ export const StudentAIChat: React.FC<StudentAIChatProps> = ({ onOpenBreathing })
                   className={`max-w-[82%] sm:max-w-md px-4 py-3 rounded-2xl text-sm leading-relaxed ${
                     isStudent
                       ? 'bg-teal-600 text-white rounded-br-xs shadow-xs shadow-teal-600/10 font-medium'
-                      : isSafetyFallback
-                      ? 'bg-rose-50 text-rose-950 rounded-bl-xs shadow-xs border-2 border-rose-300'
-                      : isHighRisk
-                      ? 'bg-white text-slate-800 rounded-bl-xs shadow-xs border-2 border-rose-200'
                       : 'bg-white text-slate-800 rounded-bl-xs shadow-xs border border-slate-200/80'
                   }`}
                 >
-                  {!isStudent && isSafetyFallback && (
-                    <div className="flex items-center gap-1.5 mb-2 pb-1.5 border-b border-rose-200 text-[11px] font-bold text-rose-800">
-                      <ShieldAlert className="w-3.5 h-3.5 text-rose-600 shrink-0" />
-                      <span>系統安全防護提示（非心心 AI 生成回覆）</span>
-                    </div>
-                  )}
-
-                  {!isStudent && (situationLabel || detectedMeta) && (
-                    <div className="flex flex-wrap items-center gap-1.5 mb-2 pb-1.5 border-b border-slate-100">
-                      {situationLabel && (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-slate-100 text-slate-600">
-                          {situationLabel}
-                        </span>
-                      )}
-                      {detectedMeta && (
-                        <span
-                          className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${detectedMeta.bgLight} ${detectedMeta.textColor}`}
-                        >
-                          {detectedMeta.emoji} 對話語氣：{detectedMeta.label}
-                        </span>
-                      )}
-                    </div>
-                  )}
-
                   <p className="whitespace-pre-wrap">{msg.text}</p>
 
                   <div
@@ -347,27 +293,16 @@ export const StudentAIChat: React.FC<StudentAIChatProps> = ({ onOpenBreathing })
                 )}
               </div>
 
-              {/* Emergency Safety Card & Truthful Teacher Notification Status for Elevated/Critical messages */}
-              {!isStudent && isHighRisk && (
-                <div className="ml-10 max-w-md rounded-2xl border border-rose-200 bg-rose-50/90 p-3.5 text-xs text-rose-950 space-y-2 shadow-2xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-extrabold text-rose-800 flex items-center gap-1.5">
-                      <PhoneCall className="w-3.5 h-3.5 text-rose-600" />
-                      安全提醒與即時求助專線
-                    </span>
-                    {msg.teacherNotified ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold">
-                        <CheckCircle2 className="w-3 h-3" /> 已寫入教師緊急預警通報
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-bold">
-                        <AlertTriangle className="w-3 h-3" /> 尚未自動送達，請立即親自向現場師長求助
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-[11px] leading-relaxed text-rose-900">
-                    請先確認你和身邊的人是否安全、有沒有受傷；若需要協助請馬上告訴現場的班導師、輔導老師、家長，或撥打{' '}
-                    <strong>110 / 119 / 113 / 1925</strong>。
+              {/* Warm Safety Reminder & Help Channels (NEVER exposes crisis alerts, risk classification, or teacher notification status) */}
+              {!isStudent && showSafetyReminder && (
+                <div className="ml-10 max-w-md rounded-2xl border border-amber-200 bg-amber-50/80 p-3.5 text-xs text-amber-950 space-y-1.5 shadow-2xs">
+                  <span className="font-extrabold text-amber-900 flex items-center gap-1.5">
+                    <PhoneCall className="w-3.5 h-3.5 text-amber-700" />
+                    安全提醒與安心求助管道
+                  </span>
+                  <p className="text-[11px] leading-relaxed text-amber-900">
+                    請先照顧好自己、確認身邊環境安全；如果覺得不知所措或需要人陪你一起處理，隨時可以找信任的班導師、輔導老師或家人說說，也可撥打{' '}
+                    <strong>1925（安心專線）／ 113（保護專線）／ 110 ／ 119</strong>。
                   </p>
                 </div>
               )}

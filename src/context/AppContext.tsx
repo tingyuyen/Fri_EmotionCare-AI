@@ -313,6 +313,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const unsubs: (() => void)[] = [];
     const uid = firebaseUser.uid;
+    const reportListenerError = (error: any, path: string) => {
+      console.error(`Firestore listener error on ${path}:`, error);
+      setLastSyncError(`雲端資料同步受限（${path}）：${error?.message || '請確認信箱驗證與權限設定'}`);
+    };
 
     try {
       // Classes listener
@@ -326,7 +330,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setClasses(dedupeById(list));
         },
         (error) => {
-          handleFirestoreError(error, OperationType.GET, 'classes');
+          reportListenerError(error, 'classes');
         }
       );
       unsubs.push(unsubClasses);
@@ -342,7 +346,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             });
             setUsers(dedupeById(list));
           },
-          (error) => handleFirestoreError(error, OperationType.GET, 'users')
+          (error) => reportListenerError(error, 'users')
         );
         unsubs.push(unsubUsers);
       } else if (currentUser.role === 'teacher' && currentUser.classId) {
@@ -359,7 +363,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             });
             setUsers(dedupeById([currentUser, ...studentsList.filter((s) => s.id !== currentUser.id)]));
           },
-          (error) => handleFirestoreError(error, OperationType.GET, 'users')
+          (error) => reportListenerError(error, 'users')
         );
         unsubs.push(unsubClassStudents);
       } else {
@@ -376,7 +380,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               }
             }
           },
-          (error) => handleFirestoreError(error, OperationType.GET, `users/${uid}`)
+          (error) => reportListenerError(error, `users/${uid}`)
         );
         unsubs.push(unsubSelf);
       }
@@ -404,7 +408,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             list.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0) || (b.createdAt || b.date).localeCompare(a.createdAt || a.date));
             setMoodLogs(list);
           },
-          (error) => handleFirestoreError(error, OperationType.GET, 'mood_logs')
+          (error) => reportListenerError(error, 'mood_logs')
         );
         unsubs.push(unsubMood);
       }
@@ -430,7 +434,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             list.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0) || b.createdAt.localeCompare(a.createdAt));
             setCareNotes(list);
           },
-          (error) => handleFirestoreError(error, OperationType.GET, 'care_notes')
+          (error) => reportListenerError(error, 'care_notes')
         );
         unsubs.push(unsubCare);
       }
@@ -467,9 +471,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setChatMessagesMap(grouped);
             setChatMessagesLoaded(true);
           },
-          (error) => handleFirestoreError(error, OperationType.GET, 'chat_messages')
+          (error) => {
+            reportListenerError(error, 'chat_messages');
+            setChatMessagesLoaded(true);
+          }
         );
         unsubs.push(unsubChat);
+      } else {
+        setChatMessagesLoaded(true);
       }
 
       // Chat sessions listener — strictly scoped!
@@ -496,19 +505,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setChatSessions(list);
             setChatSessionsLoaded(true);
           },
-          (error) => handleFirestoreError(error, OperationType.GET, 'chat_sessions')
+          (error) => {
+            reportListenerError(error, 'chat_sessions');
+            setChatSessionsLoaded(true);
+          }
         );
         unsubs.push(unsubSessions);
+      } else {
+        setChatSessionsLoaded(true);
       }
 
-      // Crisis alerts listener
+      // Crisis alerts listener — Teachers & Admins ONLY (background creation only for students)
       let alertQueryRef: ReturnType<typeof query> | ReturnType<typeof collection> | null = null;
       if (currentUser.role === 'admin') {
         alertQueryRef = collection(db, 'crisis_alerts');
       } else if (currentUser.role === 'teacher' && currentUser.classId) {
         alertQueryRef = query(collection(db, 'crisis_alerts'), where('classId', '==', currentUser.classId));
-      } else if (currentUser.role === 'student') {
-        alertQueryRef = query(collection(db, 'crisis_alerts'), where('studentId', '==', uid));
       }
 
       if (alertQueryRef) {
@@ -524,9 +536,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             list.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
             setCrisisAlerts(list);
           },
-          (error) => handleFirestoreError(error, OperationType.GET, 'crisis_alerts')
+          (error) => reportListenerError(error, 'crisis_alerts')
         );
         unsubs.push(unsubAlerts);
+      } else {
+        setCrisisAlerts([]);
       }
 
       // Chat access audit logs listener — Teachers (own views) & Admins!
@@ -550,7 +564,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             list.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0) || b.timestamp.localeCompare(a.timestamp));
             setChatAccessLogs(list);
           },
-          (error) => handleFirestoreError(error, OperationType.GET, 'chat_access_logs')
+          (error) => reportListenerError(error, 'chat_access_logs')
         );
         unsubs.push(unsubAudit);
       }
@@ -883,6 +897,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   ) => {
     if (!currentUser) throw new Error('請先登入');
     const nowStr = getTaiwanDateTimeString();
+    const nowMs = Date.now();
     const updates = stripUndefined({
       status,
       acknowledgedBy: currentUser.id,
@@ -891,21 +906,80 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       resolutionNote: resolutionNote?.trim() ? resolutionNote.trim().slice(0, 1000) : undefined,
     });
 
+    const prevAlerts = crisisAlerts;
+    const prevSessions = chatSessions;
+    const targetAlert = prevAlerts.find((a) => a.id === alertId);
+
+    // Optimistic state update so resolved alerts immediately leave the pending list while remaining in history
+    setCrisisAlerts((prev) =>
+      prev.map((a) => (a.id === alertId ? { ...a, ...updates } : a))
+    );
+
+    if (status === 'resolved' && targetAlert) {
+      if (targetAlert.sessionId) {
+        const remainingOpen = prevAlerts.some(
+          (a) =>
+            a.id !== alertId &&
+            a.sessionId === targetAlert.sessionId &&
+            a.status !== 'resolved'
+        );
+        if (!remainingOpen) {
+          setChatSessions((prev) =>
+            prev.map((s) =>
+              s.id === targetAlert.sessionId
+                ? {
+                    ...s,
+                    unresolvedHighRisk: false,
+                    unresolvedEvents: [],
+                    updatedAt: nowStr,
+                    updatedAtMs: nowMs,
+                  }
+                : s
+            )
+          );
+        }
+      } else {
+        const anyOpenForStudent = prevAlerts.some(
+          (a) => a.id !== alertId && a.studentId === targetAlert.studentId && a.status !== 'resolved'
+        );
+        if (!anyOpenForStudent) {
+          setChatSessions((prev) =>
+            prev.map((s) =>
+              s.studentId === targetAlert.studentId && s.unresolvedHighRisk
+                ? {
+                    ...s,
+                    unresolvedHighRisk: false,
+                    unresolvedEvents: [],
+                    updatedAt: nowStr,
+                    updatedAtMs: nowMs,
+                  }
+                : s
+            )
+          );
+        }
+      }
+    }
+
     setSyncStatus('syncing');
     try {
       await updateDoc(doc(db, 'crisis_alerts', alertId), updates);
-      if (status === 'resolved') {
-        const targetAlert = crisisAlerts.find((a) => a.id === alertId);
-        if (targetAlert?.sessionId) {
-          const remainingOpen = crisisAlerts.some(
+      if (status === 'resolved' && targetAlert) {
+        if (targetAlert.sessionId) {
+          const remainingOpen = prevAlerts.some(
             (a) =>
               a.id !== alertId &&
               a.sessionId === targetAlert.sessionId &&
               a.status !== 'resolved'
           );
           if (!remainingOpen) {
-            const targetSession = chatSessions.find((s) => s.id === targetAlert.sessionId);
-            if (targetSession && targetSession.unresolvedHighRisk) {
+            let targetSession = prevSessions.find((s) => s.id === targetAlert.sessionId);
+            if (!targetSession) {
+              const snap = await getDoc(doc(db, 'chat_sessions', targetAlert.sessionId)).catch(() => null);
+              if (snap && snap.exists()) {
+                targetSession = snap.data() as ChatSession;
+              }
+            }
+            if (targetSession) {
               await setDoc(
                 doc(db, 'chat_sessions', targetSession.id),
                 stripUndefined({
@@ -913,16 +987,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   unresolvedHighRisk: false,
                   unresolvedEvents: [],
                   updatedAt: nowStr,
-                  updatedAtMs: Date.now(),
+                  updatedAtMs: nowMs,
                 }),
                 { merge: true }
               ).catch(() => {});
             }
           }
+        } else {
+          const anyOpenForStudent = prevAlerts.some(
+            (a) => a.id !== alertId && a.studentId === targetAlert.studentId && a.status !== 'resolved'
+          );
+          if (!anyOpenForStudent) {
+            const sessionsToClear = prevSessions.filter(
+              (s) => s.studentId === targetAlert.studentId && s.unresolvedHighRisk
+            );
+            await Promise.all(
+              sessionsToClear.map((s) =>
+                setDoc(
+                  doc(db, 'chat_sessions', s.id),
+                  stripUndefined({
+                    ...s,
+                    unresolvedHighRisk: false,
+                    unresolvedEvents: [],
+                    updatedAt: nowStr,
+                    updatedAtMs: nowMs,
+                  }),
+                  { merge: true }
+                ).catch(() => {})
+              )
+            );
+          }
         }
       }
       setSyncStatus('synced');
     } catch (err) {
+      setCrisisAlerts(prevAlerts);
+      setChatSessions(prevSessions);
       setSyncStatus('error');
       handleFirestoreError(err, OperationType.UPDATE, `crisis_alerts/${alertId}`);
     }
@@ -1101,11 +1201,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           classId: currentUser.classId,
           sender: 'ai',
           text: data?.localCrisisMatch
-            ? `【系統安全提示｜AI 服務暫時無法連線】你剛才提到的內容讓我們很關心你的安全。請先確認你或身邊的人目前是否安全、有沒有受傷，並立刻向現場的班導師、輔導老師或家人求助；緊急狀況請撥打 110、119、113 或 1925。${
-                fallbackNotified
-                  ? '（系統已將緊急關懷通報寫入教師預警清單）'
-                  : '（目前無法自動通知老師，請務必親自向現場大人求助）'
-              }`
+            ? '【安全提醒｜AI 服務暫時無法連線】你剛才提到的內容讓我們很關心你的安全。請先確認你或身邊的人目前是否安全、有沒有受傷，並立刻向現場的班導師、輔導老師或家人求助；緊急狀況請撥打 110、119、113 或 1925。'
             : `【系統通知｜AI 服務暫時不可用】${errMessage}（此為系統提示，並非心心 AI 生成的回覆）`,
           aiStatus: data?.localCrisisMatch ? 'safety_fallback' : 'error_notice',
           riskLevel: data?.localCrisisMatch ? 'critical' : 'none',
@@ -1257,7 +1353,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const addUser = async (
     userData: Omit<User, 'id'> & { password?: string; firestoreOnlyFallback?: boolean }
   ): Promise<AdminMutationResult> => {
-    if (!firebaseUser || currentUser?.role !== 'admin') throw new Error('請先登入管理員帳號');
+    if (!firebaseUser || currentUser?.role !== 'admin') {
+      throw new Error('權限不足：僅限管理員端可新增學生或教師帳號。');
+    }
     setSyncStatus('syncing');
 
     const idToken = await firebaseUser.getIdToken();
@@ -1536,37 +1634,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const getStudentChatMessages = (studentId: string) => {
-    if (!currentUser) {
-      return { allowed: false, messages: [], error: '請先登入系統' };
-    }
-    const targetStudent = users.find((u) => u.id === studentId);
-    if (!targetStudent) {
-      return { allowed: false, messages: [], error: '查無該名學生檔案（跨班學生不提供查詢存取）' };
-    }
-
-    if (currentUser.role === 'teacher') {
-      const teacherClassId = currentUser.classId;
-      if (!teacherClassId || targetStudent.classId !== teacherClassId) {
-        return {
-          allowed: false,
-          messages: [],
-          error: `【存取被拒絕】您為「${currentUser.className || '所屬班級'}」導師，依校園隱私及安全規範，嚴格禁止跨班查閱「${targetStudent.className || targetStudent.classId}」之學生對話紀錄。`,
-        };
+  const getStudentChatMessages = useCallback(
+    (studentId: string) => {
+      if (!currentUser) {
+        return { allowed: false, messages: [], error: '請先登入系統' };
       }
-    } else if (currentUser.role === 'student') {
-      if (currentUser.id !== studentId) {
-        return {
-          allowed: false,
-          messages: [],
-          error: '【存取被拒絕】學生僅具備個人對話查閱權限，禁止查閱其他同學之 AI 對話紀錄。',
-        };
-      }
-    }
 
-    const messages = chatMessagesMap[studentId] || [];
-    return { allowed: true, messages };
-  };
+      if (currentUser.role === 'admin') {
+        const messages = chatMessagesMap[studentId] || [];
+        return { allowed: true, messages };
+      }
+
+      const targetStudent = users.find((u) => u.id === studentId);
+      const classScopedMessages = chatMessagesMap[studentId] || [];
+      if (!targetStudent) {
+        if (
+          currentUser.role === 'teacher' &&
+          currentUser.classId &&
+          classScopedMessages.some((m) => m.classId === currentUser.classId)
+        ) {
+          return { allowed: true, messages: classScopedMessages };
+        }
+        return { allowed: false, messages: [], error: '查無該名學生檔案（跨班學生不提供查詢存取）' };
+      }
+
+      if (currentUser.role === 'teacher') {
+        const teacherClassId = currentUser.classId;
+        if (!teacherClassId || targetStudent.classId !== teacherClassId) {
+          return {
+            allowed: false,
+            messages: [],
+            error: `【存取被拒絕】您為「${currentUser.className || '所屬班級'}」導師，依校園隱私及安全規範，嚴格禁止跨班查閱「${targetStudent.className || targetStudent.classId}」之學生對話紀錄。`,
+          };
+        }
+      } else if (currentUser.role === 'student') {
+        if (currentUser.id !== studentId) {
+          return {
+            allowed: false,
+            messages: [],
+            error: '【存取被拒絕】學生僅具備個人對話查閱權限，禁止查閱其他同學之 AI 對話紀錄。',
+          };
+        }
+      }
+
+      const messages = chatMessagesMap[studentId] || [];
+      return { allowed: true, messages };
+    },
+    [currentUser, users, chatMessagesMap]
+  );
 
   return (
     <AppContext.Provider
