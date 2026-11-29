@@ -11,6 +11,7 @@ import {
   ChatAccessLog,
   CrisisAlert,
   AiUsageSummary,
+  GeminiDiagnosticResult,
 } from '../types';
 import {
   LEGACY_PRESET_USER_IDS,
@@ -137,6 +138,7 @@ interface AppContextType {
   generateTeacherActivationLink: (userId: string, email: string) => Promise<{ ok: boolean; activationLink?: string; error?: string }>;
   deleteUser: (userId: string, firestoreOnlyFallback?: boolean) => Promise<AdminMutationResult>;
   fetchAiUsageSummary: () => Promise<AiUsageSummary | null>;
+  runGeminiDiagnosticCheck: (testModel?: string) => Promise<GeminiDiagnosticResult | null>;
   cleanupLegacyPresetUsers: () => Promise<{ deletedUsers: number; deletedClasses: number }>;
 }
 
@@ -1163,7 +1165,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const baseErr =
           data?.error ||
           `AI 伺服器回應異常（HTTP ${response.status}），Gemini AI 服務暫時不可用，請稍後再試。`;
-        const errMessage = data?.errorCode ? `${baseErr}（代碼：${data.errorCode}）` : baseErr;
+        const codeTag = data?.errorCode
+          ? `（代碼：${data.errorCode}${data?.upstreamStatus ? ` / 上游 HTTP ${data.upstreamStatus}` : ''}）`
+          : '';
+        const errMessage = `${baseErr}${codeTag}`;
         setLastChatError(errMessage);
 
         let fallbackNotified = false;
@@ -1590,6 +1595,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const runGeminiDiagnosticCheck = async (
+    testModel?: string
+  ): Promise<GeminiDiagnosticResult | null> => {
+    if (!firebaseUser) return null;
+    try {
+      const idToken = await firebaseUser.getIdToken();
+      const qs = testModel && testModel.trim()
+        ? `?testModel=${encodeURIComponent(testModel.trim())}`
+        : '';
+      const resp = await fetch(`/api/admin/gemini-check${qs}`, {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const data = await resp.json().catch(() => null);
+      if (!data) return null;
+      return data as GeminiDiagnosticResult;
+    } catch {
+      return null;
+    }
+  };
+
   // Explicit Admin-only cleanup to delete previously seeded legacy preset users/classes
   const cleanupLegacyPresetUsers = async (): Promise<{ deletedUsers: number; deletedClasses: number }> => {
     if (currentUser?.role !== 'admin') {
@@ -1734,6 +1759,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         generateTeacherActivationLink,
         deleteUser,
         fetchAiUsageSummary,
+        runGeminiDiagnosticCheck,
         cleanupLegacyPresetUsers,
       }}
     >

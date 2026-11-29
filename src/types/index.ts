@@ -172,6 +172,35 @@ export interface AiUsageSummary {
   activeUsersToday: number;
 }
 
+export interface GeminiModelCheckResult {
+  available: boolean;
+  latencyMs?: number;
+  upstreamStatus?: number | null;
+  errorCode?: string;
+  category?: string;
+  detail?: string;
+}
+
+export interface GeminiDiagnosticResult {
+  ok: boolean;
+  configuredModel: string;
+  fallbackModel?: string;
+  hasGeminiKey: boolean;
+  runtime?: string;
+  hasGeminiBaseUrlOverride?: boolean;
+  errorCode?: string;
+  errorCategory?: string;
+  checks?: Record<string, GeminiModelCheckResult>;
+  lastGeminiError?: {
+    timestamp: string;
+    scope: string;
+    category: string;
+    errorCode: string;
+    model: string;
+    upstreamStatus: number | null;
+  } | null;
+}
+
 export interface MoodMeta {
   type: MoodType;
   label: string;

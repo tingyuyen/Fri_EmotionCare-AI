@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useApp, AdminMutationResult } from '../../context/AppContext';
-import { User, AiUsageSummary, SITUATION_LABELS } from '../../types';
+import { User, AiUsageSummary, GeminiDiagnosticResult, SITUATION_LABELS } from '../../types';
 import { LEGACY_PRESET_USER_IDS } from '../../data/mockData';
 import { StudentDetailModal } from '../TeacherPortal/StudentDetailModal';
 import { CareNoteModal } from '../TeacherPortal/CareNoteModal';
@@ -52,6 +52,7 @@ export const AdminDashboard: React.FC = () => {
     generateTeacherActivationLink,
     deleteUser,
     fetchAiUsageSummary,
+    runGeminiDiagnosticCheck,
     cleanupLegacyPresetUsers,
   } = useApp();
 
@@ -85,9 +86,12 @@ export const AdminDashboard: React.FC = () => {
   const [activationLinkError, setActivationLinkError] = useState<string | null>(null);
   const [loadingActivationLink, setLoadingActivationLink] = useState(false);
 
-  // AI usage monitor state
+  // AI usage monitor & live Gemini diagnostic state
   const [aiUsage, setAiUsage] = useState<AiUsageSummary | null>(null);
   const [loadingUsage, setLoadingUsage] = useState(false);
+  const [geminiDiag, setGeminiDiag] = useState<GeminiDiagnosticResult | null>(null);
+  const [runningGeminiDiag, setRunningGeminiDiag] = useState(false);
+  const [customTestModel, setCustomTestModel] = useState('gemini-2.5-flash');
 
   // Class Form State
   const [showAddClass, setShowAddClass] = useState(false);
@@ -155,6 +159,19 @@ export const AdminDashboard: React.FC = () => {
       setAiUsage(data);
     } finally {
       setLoadingUsage(false);
+    }
+  };
+
+  const handleRunGeminiDiag = async () => {
+    setRunningGeminiDiag(true);
+    try {
+      const res = await runGeminiDiagnosticCheck(customTestModel.trim() || undefined);
+      setGeminiDiag(res);
+      if (!res) {
+        showToast('無法取得 Gemini 模型檢測結果，請確認網路或管理員登入狀態。', 'error');
+      }
+    } finally {
+      setRunningGeminiDiag(false);
     }
   };
 
@@ -1537,6 +1554,96 @@ export const AdminDashboard: React.FC = () => {
                     {aiUsage.adminSdkReady ? 'Admin SDK 就緒' : '尚未配置憑證'}
                   </span>
                 </div>
+              </div>
+
+              {/* Live Gemini Model Connectivity & generateContent Smoke Test */}
+              <div className="p-4 rounded-2xl border border-blue-200 bg-blue-50/40 space-y-3 text-xs">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <span className="font-extrabold text-slate-800 block">
+                      各 Gemini 模型即時實測（generateContent 診斷）
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      實際對目前主模型（gemini-4-hydrogen）、備援模型（gemini-3.1-flash-lite）及自訂測試模型送出測試請求，直接確認上游 HTTP 狀態與可用性。
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                    <input
+                      type="text"
+                      value={customTestModel}
+                      onChange={(e) => setCustomTestModel(e.target.value)}
+                      placeholder="額外測試模型名稱"
+                      className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-mono text-slate-700 w-40 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleRunGeminiDiag}
+                      disabled={runningGeminiDiag}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${runningGeminiDiag ? 'animate-spin' : ''}`} />
+                      {runningGeminiDiag ? '測試連線中...' : '立即檢測各模型'}
+                    </button>
+                  </div>
+                </div>
+
+                {geminiDiag && (
+                  <div className="space-y-2 pt-1">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+                      <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 font-mono">
+                        執行環境：{geminiDiag.runtime || 'node'}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 font-mono">
+                        主模型：{geminiDiag.configuredModel}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 font-mono">
+                        Base URL 覆寫：{geminiDiag.hasGeminiBaseUrlOverride ? '有（Proxy/自訂）' : '無（直連公開端點）'}
+                      </span>
+                    </div>
+
+                    {geminiDiag.checks && (
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                        {Object.entries(geminiDiag.checks).map(([modelName, info]) => (
+                          <div
+                            key={modelName}
+                            className={`p-3 rounded-xl border ${
+                              info.available
+                                ? 'bg-white border-emerald-200'
+                                : 'bg-white border-rose-200'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono font-bold text-slate-800 truncate">
+                                {modelName}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold shrink-0 ${
+                                  info.available
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-rose-100 text-rose-800'
+                                }`}
+                              >
+                                {info.available
+                                  ? `正常 (${info.latencyMs ?? 0}ms)`
+                                  : `失敗${info.upstreamStatus ? ` HTTP ${info.upstreamStatus}` : ''}`}
+                              </span>
+                            </div>
+                            {info.errorCode && (
+                              <p className="text-[10px] font-mono text-rose-700 mt-1">
+                                {info.errorCode} ({info.category})
+                              </p>
+                            )}
+                            {info.detail && (
+                              <p className="text-[11px] text-slate-600 mt-1 break-all">
+                                {info.detail}
+                              </p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           )}

@@ -140,6 +140,28 @@ const DEPRECATED_GEMINI_MODELS = new Set([
 const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite';
 
+function supportsThinkingLevel(model: string): boolean {
+  const m = model.trim().toLowerCase();
+  return (
+    (m.startsWith('gemini-3') || m.startsWith('gemini-4')) &&
+    !m.includes('image') &&
+    !m.includes('tts') &&
+    !m.includes('live')
+  );
+}
+
+function getCandidateModels(primaryModel: string): string[] {
+  return Array.from(new Set([primaryModel, FALLBACK_GEMINI_MODEL].filter(Boolean)));
+}
+
+function sanitizeErrorDetail(raw: string): string {
+  return String(raw || '')
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 240);
+}
+
 function getConfiguredGeminiModel(): string {
   const requested = (process.env.GEMINI_MODEL || '').trim();
   if (!requested) return DEFAULT_GEMINI_MODEL;
@@ -269,6 +291,17 @@ function classifyGeminiError(err: any, model: string): ClassifiedGeminiError {
     };
   }
 
+  if (upstreamStatus === 400 || lower.includes('invalid_argument')) {
+    return {
+      httpStatus: 502,
+      errorCode: 'GEMINI_BAD_REQUEST',
+      category: 'model',
+      userMessage: `AI 模型（${model}）拒絕此請求格式或參數（HTTP 400），請查看診斷細節。`,
+      rawMessage,
+      upstreamStatus,
+    };
+  }
+
   if (
     rawMessage === 'EMPTY_GEMINI_RESPONSE' ||
     rawMessage === 'INVALID_JSON_GEMINI_RESPONSE' ||
@@ -301,8 +334,8 @@ function classifyGeminiError(err: any, model: string): ClassifiedGeminiError {
   return {
     httpStatus: 503,
     errorCode: 'GEMINI_UPSTREAM_ERROR',
-    category: 'deployment',
-    userMessage: '心心 AI 服務暫時不可用，本次回覆未由 AI 生成，請稍後再試或聯繫師長。',
+    category: upstreamStatus === 503 || upstreamStatus === 500 ? 'model' : 'deployment',
+    userMessage: `心心 AI 服務暫時不可用（模型 ${model}${upstreamStatus ? ` / HTTP ${upstreamStatus}` : ''}），本次回覆未由 AI 生成，請稍後再試或聯繫師長。`,
     rawMessage,
     upstreamStatus,
   };
@@ -1307,57 +1340,67 @@ export async function generateXinxinReply(params: {
   });
 
   const primaryModel = getConfiguredGeminiModel();
-  const candidateModels =
-    primaryModel === FALLBACK_GEMINI_MODEL
-      ? [primaryModel]
-      : [primaryModel, FALLBACK_GEMINI_MODEL];
+  const candidateModels = getCandidateModels(primaryModel);
 
   let response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>> | null = null;
   let modelUsed = primaryModel;
   let lastError: any = null;
+  const attemptNotes: string[] = [];
 
   for (const candidate of candidateModels) {
     modelUsed = candidate;
     try {
+      const requestConfig: Record<string, any> = {
+        systemInstruction: fullSystemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: CHAT_RESPONSE_SCHEMA,
+      };
+      if (supportsThinkingLevel(candidate)) {
+        requestConfig.thinkingConfig = {
+          thinkingLevel: ThinkingLevel.LOW,
+        };
+      }
+
       response = await aiClient.models.generateContent({
         model: candidate,
         contents,
-        config: {
-          systemInstruction: fullSystemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: CHAT_RESPONSE_SCHEMA,
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.LOW,
-          },
-        },
+        config: requestConfig,
       });
       break;
     } catch (err: any) {
       lastError = err;
       const classified = classifyGeminiError(err, candidate);
+      attemptNotes.push(
+        `${candidate}: ${classified.errorCode}${classified.upstreamStatus ? `(${classified.upstreamStatus})` : ''}`
+      );
+      const isKeyOrNetworkError =
+        classified.category === 'api_key' || classified.errorCode === 'GEMINI_NETWORK_ERROR';
       const canFallback =
-        classified.errorCode === 'GEMINI_MODEL_UNAVAILABLE' &&
-        candidate !== candidateModels[candidateModels.length - 1];
+        !isKeyOrNetworkError && candidate !== candidateModels[candidateModels.length - 1];
       if (canFallback) {
         logServerDiagnostic({
           level: 'warn',
           scope: 'api/gemini/chat/fallback',
-          category: 'model',
+          category: classified.category,
           errorCode: classified.errorCode,
           model: candidate,
           upstreamStatus: classified.upstreamStatus,
-          message: `Model "${candidate}" unavailable; retrying with "${FALLBACK_GEMINI_MODEL}". Detail: ${classified.rawMessage}`,
+          message: `Model "${candidate}" failed (${classified.errorCode}); retrying with "${FALLBACK_GEMINI_MODEL}". Detail: ${sanitizeErrorDetail(classified.rawMessage)}`,
         });
         continue;
       }
       throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
         _attemptedModel: candidate,
+        _attemptedModels: attemptNotes,
       });
     }
   }
 
   if (!response) {
-    throw lastError || new Error('GEMINI_UPSTREAM_ERROR');
+    throw Object.assign(lastError || new Error('GEMINI_UPSTREAM_ERROR'), {
+      _attemptedModel: modelUsed,
+      _attemptedModels: attemptNotes,
+    });
   }
 
   const rawText = (response.text ?? '').trim();
@@ -1880,7 +1923,9 @@ export function createApp() {
     } catch (err: any) {
       usageMetrics.failedRequestsToday += 1;
       const attemptedModel = String(err?._attemptedModel || getConfiguredGeminiModel());
+      const attemptedModels = Array.isArray(err?._attemptedModels) ? err._attemptedModels : undefined;
       const classified = classifyGeminiError(err, attemptedModel);
+      const upstreamDetail = sanitizeErrorDetail(classified.rawMessage);
 
       logServerDiagnostic({
         level: 'error',
@@ -1889,7 +1934,7 @@ export function createApp() {
         errorCode: classified.errorCode,
         model: attemptedModel,
         upstreamStatus: classified.upstreamStatus,
-        message: classified.rawMessage,
+        message: upstreamDetail,
       });
 
       res.status(classified.httpStatus).json({
@@ -1897,6 +1942,9 @@ export function createApp() {
         errorCode: classified.errorCode,
         errorCategory: classified.category,
         model: attemptedModel,
+        upstreamStatus: classified.upstreamStatus,
+        upstreamDetail,
+        attemptedModels,
         serviceUnavailable: true,
         localCrisisMatch: matchesHighRiskKeywords(message),
       });
@@ -1935,50 +1983,55 @@ export function createApp() {
       .join('\n');
 
     const primaryModel = getConfiguredGeminiModel();
-    const candidateModels =
-      primaryModel === FALLBACK_GEMINI_MODEL
-        ? [primaryModel]
-        : [primaryModel, FALLBACK_GEMINI_MODEL];
+    const candidateModels = getCandidateModels(primaryModel);
 
     let attemptedModel = primaryModel;
+    const attemptNotes: string[] = [];
     try {
       let response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>> | null = null;
       for (const candidate of candidateModels) {
         attemptedModel = candidate;
         try {
+          const summaryConfig: Record<string, any> = {
+            systemInstruction:
+              '你是校園輔導資料整理助手。請依據實際對話內容客觀歸納情緒傾向、討論主題、是否含安全風險（霸凌、暴力、自傷等），以及給導師的具體日常關懷建議（2~3句）。不可編造對話未提及之事實。',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                primaryEmotion: {
+                  type: Type.STRING,
+                  enum: ['happy', 'calm', 'anxious', 'sad', 'angry', 'tired'],
+                },
+                topics: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                careKeypoints: { type: Type.STRING },
+                safetyAlert: { type: Type.BOOLEAN },
+              },
+              required: ['primaryEmotion', 'topics', 'careKeypoints', 'safetyAlert'],
+            },
+          };
+          if (supportsThinkingLevel(candidate)) {
+            summaryConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+          }
+
           response = await aiClient.models.generateContent({
             model: candidate,
             contents: `請閱讀以下國小學生「${String(studentName || '同學').slice(0, 30)}」近期與校園 AI 的對話紀錄，產出給責任導師的客觀關懷摘要（繁體中文，不臆測診斷）：\n\n${transcriptText}`,
-            config: {
-              systemInstruction:
-                '你是校園輔導資料整理助手。請依據實際對話內容客觀歸納情緒傾向、討論主題、是否含安全風險（霸凌、暴力、自傷等），以及給導師的具體日常關懷建議（2~3句）。不可編造對話未提及之事實。',
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  primaryEmotion: {
-                    type: Type.STRING,
-                    enum: ['happy', 'calm', 'anxious', 'sad', 'angry', 'tired'],
-                  },
-                  topics: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                  },
-                  careKeypoints: { type: Type.STRING },
-                  safetyAlert: { type: Type.BOOLEAN },
-                },
-                required: ['primaryEmotion', 'topics', 'careKeypoints', 'safetyAlert'],
-              },
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            },
+            config: summaryConfig,
           });
           break;
         } catch (modelErr: any) {
           const classifiedModelErr = classifyGeminiError(modelErr, candidate);
-          if (
-            classifiedModelErr.errorCode === 'GEMINI_MODEL_UNAVAILABLE' &&
-            candidate !== candidateModels[candidateModels.length - 1]
-          ) {
+          attemptNotes.push(
+            `${candidate}: ${classifiedModelErr.errorCode}${classifiedModelErr.upstreamStatus ? `(${classifiedModelErr.upstreamStatus})` : ''}`
+          );
+          const isKeyOrNetworkError =
+            classifiedModelErr.category === 'api_key' ||
+            classifiedModelErr.errorCode === 'GEMINI_NETWORK_ERROR';
+          if (!isKeyOrNetworkError && candidate !== candidateModels[candidateModels.length - 1]) {
             continue;
           }
           throw modelErr;
@@ -2007,6 +2060,7 @@ export function createApp() {
     } catch (err: any) {
       usageMetrics.failedRequestsToday += 1;
       const classified = classifyGeminiError(err, attemptedModel);
+      const upstreamDetail = sanitizeErrorDetail(classified.rawMessage);
       logServerDiagnostic({
         level: 'error',
         scope: 'api/gemini/summarize-student',
@@ -2014,57 +2068,99 @@ export function createApp() {
         errorCode: classified.errorCode,
         model: attemptedModel,
         upstreamStatus: classified.upstreamStatus,
-        message: classified.rawMessage,
+        message: upstreamDetail,
       });
       res.status(classified.httpStatus).json({
         error: classified.userMessage,
         errorCode: classified.errorCode,
         errorCategory: classified.category,
         model: attemptedModel,
+        upstreamStatus: classified.upstreamStatus,
+        upstreamDetail,
+        attemptedModels: attemptNotes,
       });
     }
   });
 
-  // Admin: Live Gemini Model & API Key Diagnostic Check
-  app.get('/api/admin/gemini-check', requireAuth, requireAdmin, async (_req: AuthedRequest, res: Response) => {
+  // Admin: Live Gemini Model & API Key Diagnostic Check (runs real generateContent smoke test)
+  app.get('/api/admin/gemini-check', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
     const aiClient = getGeminiClient();
     const configuredModel = getConfiguredGeminiModel();
+    const rawExtraModel = typeof req.query?.testModel === 'string' ? req.query.testModel.trim() : '';
+    const extraModel =
+      rawExtraModel &&
+      /^[a-zA-Z0-9._-]{3,64}$/.test(rawExtraModel) &&
+      !DEPRECATED_GEMINI_MODELS.has(rawExtraModel)
+        ? rawExtraModel
+        : '';
+
     if (!aiClient) {
       res.status(503).json({
         ok: false,
         errorCode: 'GEMINI_NOT_CONFIGURED',
         errorCategory: 'api_key',
         configuredModel,
+        fallbackModel: FALLBACK_GEMINI_MODEL,
         hasGeminiKey: false,
+        runtime: process.env.VERCEL === '1' ? 'vercel' : 'node',
+        hasGeminiBaseUrlOverride: Boolean((process.env.GOOGLE_GEMINI_BASE_URL || '').trim()),
       });
       return;
     }
 
     const modelsToCheck = Array.from(
-      new Set([configuredModel, FALLBACK_GEMINI_MODEL, 'gemini-3.8-flash'])
+      new Set([configuredModel, FALLBACK_GEMINI_MODEL, extraModel].filter(Boolean))
     );
-    const checks: Record<string, { available: boolean; errorCode?: string; category?: string; detail?: string }> = {};
+    const checks: Record<
+      string,
+      {
+        available: boolean;
+        latencyMs: number;
+        upstreamStatus?: number | null;
+        errorCode?: string;
+        category?: string;
+        detail?: string;
+      }
+    > = {};
 
     for (const modelName of modelsToCheck) {
+      const started = Date.now();
       try {
-        await aiClient.models.get({ model: modelName });
-        checks[modelName] = { available: true };
+        const testConfig: Record<string, any> = {};
+        if (supportsThinkingLevel(modelName)) {
+          testConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
+        const testRes = await aiClient.models.generateContent({
+          model: modelName,
+          contents: 'Reply with OK',
+          config: testConfig,
+        });
+        const replyPreview = (testRes.text ?? '').trim().slice(0, 40);
+        checks[modelName] = {
+          available: Boolean(replyPreview),
+          latencyMs: Date.now() - started,
+          detail: replyPreview ? `OK (${replyPreview})` : 'Empty response text',
+        };
       } catch (err: any) {
         const classified = classifyGeminiError(err, modelName);
         checks[modelName] = {
           available: false,
+          latencyMs: Date.now() - started,
+          upstreamStatus: classified.upstreamStatus,
           errorCode: classified.errorCode,
           category: classified.category,
-          detail: classified.rawMessage.slice(0, 160),
+          detail: sanitizeErrorDetail(classified.rawMessage),
         };
       }
     }
 
     res.json({
-      ok: Boolean(checks[configuredModel]?.available || checks[FALLBACK_GEMINI_MODEL]?.available),
+      ok: Object.values(checks).some((c) => c.available),
       configuredModel,
       fallbackModel: FALLBACK_GEMINI_MODEL,
       hasGeminiKey: true,
+      runtime: process.env.VERCEL === '1' ? 'vercel' : 'node',
+      hasGeminiBaseUrlOverride: Boolean((process.env.GOOGLE_GEMINI_BASE_URL || '').trim()),
       checks,
       lastGeminiError: lastGeminiDiagnostic,
     });
