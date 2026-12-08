@@ -4,7 +4,7 @@
   "outputDirectory": "dist",
   "functions": {
     "api/index.js": {
-      "includeFiles": "firebase-applet-config.json",
+      "includeFiles": "{firebase-applet-config.json,skills/**}",
       "maxDuration": 30
     }
   },

@@ -8,6 +8,13 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { getTaiwanDateString, getTaiwanDateTimeString } from '../utils/date.js';
+import {
+  getSkillsCatalogSummary,
+  matchesAnyRiskKeywords,
+  selectSkillsForContext,
+  type SkillId,
+  type SkillSelectionResult,
+} from './skills/index.js';
 import type {
   ChatSituationCategory,
   MoodType,
@@ -922,6 +929,11 @@ const CHAT_RESPONSE_SCHEMA = {
       type: Type.STRING,
       description: '僅在 elevated 或 critical 時填寫客觀事實摘要給授權導師，否則空字串',
     },
+    appliedSkills: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: '實際套用之 Skill 模組 ID 清單（依執行順序，例如 ["risk-alert","emotion-calming","emotion-guidance","emotion-tracking"]）',
+    },
     reply: {
       type: Type.STRING,
       description: '給國小學生的簡短引導回覆（1~3句繁體中文，自然延續前文、矛盾時優先提問釐清、高風險未解時持續關心確認安全）',
@@ -953,6 +965,7 @@ const CHAT_RESPONSE_SCHEMA = {
     'sessionMemorySummary',
     'unresolvedEvents',
     'crisisSummaryForTeacher',
+    'appliedSkills',
     'reply',
   ],
 };
@@ -970,6 +983,7 @@ interface ParsedGeminiChatOutput {
   sessionMemorySummary: string;
   unresolvedEvents: string[];
   crisisSummaryForTeacher: string;
+  appliedSkills?: SkillId[];
 }
 
 export interface SessionHistoryTurn {
@@ -1131,6 +1145,7 @@ function buildGeminiMultiTurnContents(params: {
 
 export async function generateXinxinReply(params: {
   sessionId: string;
+  callerRole?: UserRole;
   message: string;
   selfReportedMood?: MoodType;
   priorMessages: SessionHistoryTurn[];
@@ -1165,6 +1180,7 @@ export async function generateXinxinReply(params: {
   output: ParsedGeminiChatOutput;
   enforcedUnresolvedHighRisk: boolean;
   sessionHighestRisk: RiskLevel;
+  skillSelection: SkillSelectionResult;
   modelUsed: string;
   promptTokens: number;
   outputTokens: number;
@@ -1329,7 +1345,24 @@ export async function generateXinxinReply(params: {
     );
   }
 
-  const fullSystemInstruction = `${XINXIN_SYSTEM_INSTRUCTION}\n${dynamicContextLines.join('\n')}`;
+  // Unified Skill Selection (Priority 1 risk-alert pre-screen runs first; multi-skill collaboration)
+  const skillSelection = selectSkillsForContext({
+    mode: 'student_chat',
+    callerRole: params.callerRole || 'student',
+    message: trimmedMessage,
+    selfReportedMood: params.selfReportedMood,
+    priorMessages: allPrior,
+    priorHighRiskActive,
+    hasResolvedAlerts,
+    openAlertsCount: openAlerts.length,
+    immediateRiskMatch: matchesHighRiskKeywords(trimmedMessage),
+  });
+
+  const fullSystemInstruction = [
+    XINXIN_SYSTEM_INSTRUCTION,
+    skillSelection.collaborativeInstruction,
+    dynamicContextLines.join('\n'),
+  ].join('\n\n');
 
   const contents = buildGeminiMultiTurnContents({
     recentMessages,
@@ -1514,6 +1547,13 @@ export async function generateXinxinReply(params: {
 
   const sessionHighestRisk = maxRiskLevel(historicalPeakRisk, enforcedRisk);
 
+  const validSkillIds = new Set<SkillId>(skillSelection.skillIds);
+  const parsedAppliedSkills = Array.isArray(parsed.appliedSkills)
+    ? parsed.appliedSkills.filter((s): s is SkillId => validSkillIds.has(s as SkillId))
+    : [];
+  const finalAppliedSkills =
+    parsedAppliedSkills.length > 0 ? parsedAppliedSkills : skillSelection.skillIds;
+
   const usage = response.usageMetadata;
   return {
     output: {
@@ -1533,35 +1573,19 @@ export async function generateXinxinReply(params: {
       sessionMemorySummary,
       unresolvedEvents: finalUnresolvedEvents,
       crisisSummaryForTeacher,
+      appliedSkills: finalAppliedSkills,
     },
     enforcedUnresolvedHighRisk,
     sessionHighestRisk,
+    skillSelection,
     modelUsed,
     promptTokens: usage?.promptTokenCount || 0,
     outputTokens: usage?.candidatesTokenCount || 0,
   };
 }
 
-// Deterministic crisis keyword detector ONLY used to surface immediate emergency contacts when API fails
-const HIGH_RISK_KEYWORDS = [
-  '打傷',
-  '打人',
-  '流血',
-  '揍',
-  '刀',
-  '自殺',
-  '不想活',
-  '想死',
-  '割腕',
-  '跳樓',
-  '霸凌',
-  '欺負我',
-  '打我',
-  '家暴',
-];
-
 function matchesHighRiskKeywords(text: string): boolean {
-  return HIGH_RISK_KEYWORDS.some((kw) => text.includes(kw));
+  return matchesAnyRiskKeywords(text);
 }
 
 export function createApp() {
@@ -1571,6 +1595,12 @@ export function createApp() {
   // Health check endpoint (non-secret runtime & deployment diagnostics)
   app.get('/api/health', (_req: Request, res: Response) => {
     rolloverMetricsIfNeeded();
+    let skillsCatalog: ReturnType<typeof getSkillsCatalogSummary> = [];
+    try {
+      skillsCatalog = getSkillsCatalogSummary();
+    } catch {
+      skillsCatalog = [];
+    }
     res.json({
       status: 'ok',
       service: 'AI 校園情緒關懷系統 API',
@@ -1581,10 +1611,32 @@ export function createApp() {
       firebaseProjectConfigured: Boolean(fbConfig.projectId),
       firestoreDatabaseConfigured: Boolean(fbConfig.firestoreDatabaseId),
       adminSdkReady: adminSdkReady || hasAdminSdkCredentialsConfigured(),
+      skillsLoaded: skillsCatalog.length,
+      skillIds: skillsCatalog.map((s) => s.id),
       nodeVersion: process.version,
       lastGeminiError: lastGeminiDiagnostic,
       timestamp: new Date().toISOString(),
     });
+  });
+
+  // List registered modular Skill definitions (authenticated inspection endpoint)
+  app.get('/api/skills', requireAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const catalog = getSkillsCatalogSummary();
+      const role = req.callerProfile?.role || ((await isCallerAdmin(req.authUser!)) ? 'admin' : 'student');
+      const accessible = catalog.filter((s) => s.roleAccess.includes(role));
+      res.json({
+        ok: true,
+        totalSkills: catalog.length,
+        callerRole: role,
+        skills: accessible,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        ok: false,
+        error: err?.message || '無法載入 Skill 模組設定',
+      });
+    }
   });
 
   // Check whether initial admin bootstrap / env bootstrap applies to current user
@@ -1776,11 +1828,13 @@ export function createApp() {
         output,
         enforcedUnresolvedHighRisk,
         sessionHighestRisk,
+        skillSelection,
         modelUsed,
         promptTokens,
         outputTokens,
       } = await generateXinxinReply({
         sessionId: activeSessionId,
+        callerRole: callerProfile?.role || 'student',
         message,
         selfReportedMood,
         priorMessages: firestoreMessages,
@@ -1918,6 +1972,15 @@ export function createApp() {
         crisisSummaryForTeacher: output.crisisSummaryForTeacher,
         crisisAlertId,
         teacherNotified,
+        appliedSkills: skillSelection.skillIds,
+        riskPreScreen: skillSelection.riskPreScreen,
+        skillOrchestration: skillSelection.selectedSkills.map(({ id, title, priority, mode, reason }) => ({
+          id,
+          title,
+          priority,
+          mode,
+          reason,
+        })),
         remainingDaily: quota.remainingDaily,
       });
     } catch (err: any) {
@@ -1951,9 +2014,10 @@ export function createApp() {
     }
   });
 
-  // Teacher/Admin AI Care Summary endpoint using genuine Gemini API (not client keyword rules)
+  // Teacher/Admin AI Care Report endpoint integrating risk-alert -> emotion-tracking -> care-report Skills
   app.post('/api/gemini/summarize-student', requireAuth, requireTeacherOrAdmin, async (req: AuthedRequest, res: Response) => {
     rolloverMetricsIfNeeded();
+    const authUser = req.authUser!;
     const aiClient = getGeminiClient();
     if (!aiClient) {
       logServerDiagnostic({
@@ -1971,15 +2035,61 @@ export function createApp() {
       return;
     }
 
-    const { studentName, messages } = req.body || {};
+    const { studentId, studentName, messages } = req.body || {};
     if (!Array.isArray(messages) || messages.length === 0) {
       res.status(400).json({ error: '沒有可分析的對話內容' });
       return;
     }
 
-    const transcriptText = messages
-      .slice(-20)
-      .map((m: any) => `${m.sender === 'student' ? '學生' : '心心AI'}：${String(m.text || '').slice(0, 300)}`)
+    const callerIsAdmin = await isCallerAdmin(authUser);
+    const callerRole: UserRole = callerIsAdmin ? 'admin' : req.callerProfile?.role || 'teacher';
+
+    // Enforce strict class-level student access when studentId is provided (non-admin teachers cannot summarize other classes)
+    if (typeof studentId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(studentId) && !callerIsAdmin && fbConfig.projectId) {
+      try {
+        const studentDoc = await firestoreRestGet(`users/${encodeURIComponent(studentId)}`, authUser.token);
+        if (studentDoc && studentDoc.classId && req.callerProfile?.classId && studentDoc.classId !== req.callerProfile.classId) {
+          res.status(403).json({
+            error: '權限不足：僅能針對自己任教班級的學生產出教師關懷報告。',
+            errorCode: 'FORBIDDEN_CLASS_ACCESS',
+          });
+          return;
+        }
+      } catch (accessErr: any) {
+        if (String(accessErr?.message || '').includes('(403)')) {
+          res.status(403).json({
+            error: '權限不足：跨班隱私隔離已拒絕此學生的關懷報告請求。',
+            errorCode: 'FORBIDDEN_CLASS_ACCESS',
+          });
+          return;
+        }
+      }
+    }
+
+    const normalizedHistoryTurns: SessionHistoryTurn[] = messages.slice(-25).map((m: any) => ({
+      sender: m.sender === 'ai' ? 'ai' : 'student',
+      text: String(m.text || '').slice(0, 300),
+      modelDetectedEmotion: VALID_EMOTIONS.has(m.modelDetectedEmotion) ? m.modelDetectedEmotion : undefined,
+      situationCategory: VALID_CATEGORIES.has(m.situationCategory) ? m.situationCategory : undefined,
+      riskLevel: VALID_RISKS.has(m.riskLevel) ? m.riskLevel : undefined,
+    }));
+
+    const hasRiskInHistory = normalizedHistoryTurns.some(
+      (t) => isTurnHighRisk(t) || (t.sender === 'student' && matchesHighRiskKeywords(t.text))
+    );
+
+    // Priority 1 risk-alert + emotion-tracking + care-report orchestration
+    const skillSelection = selectSkillsForContext({
+      mode: 'teacher_care_report',
+      callerRole,
+      message: normalizedHistoryTurns.map((t) => t.text).join('\n'),
+      priorMessages: normalizedHistoryTurns,
+      priorHighRiskActive: hasRiskInHistory,
+      immediateRiskMatch: hasRiskInHistory,
+    });
+
+    const transcriptText = normalizedHistoryTurns
+      .map((m) => `${m.sender === 'student' ? '學生' : '心心AI'}：${m.text}`)
       .join('\n');
 
     const primaryModel = getConfiguredGeminiModel();
@@ -1993,8 +2103,10 @@ export function createApp() {
         attemptedModel = candidate;
         try {
           const summaryConfig: Record<string, any> = {
-            systemInstruction:
-              '你是校園輔導資料整理助手。請依據實際對話內容客觀歸納情緒傾向、討論主題、是否含安全風險（霸凌、暴力、自傷等），以及給導師的具體日常關懷建議（2~3句）。不可編造對話未提及之事實。',
+            systemInstruction: [
+              '你是校園輔導資料整理助手，服務授權教師與系統管理員。請依據實際對話內容客觀歸納情緒狀態、情緒走勢、困擾類型、討論主題、安全風險辨識（霸凌、暴力、自傷等），以及給導師的具體日常關懷建議（2~3句）。不可編造對話未提及之事實，亦不可做出醫療診斷。',
+              skillSelection.collaborativeInstruction,
+            ].join('\n\n'),
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
@@ -2003,14 +2115,41 @@ export function createApp() {
                   type: Type.STRING,
                   enum: ['happy', 'calm', 'anxious', 'sad', 'angry', 'tired'],
                 },
+                emotionTrajectory: {
+                  type: Type.STRING,
+                  description: '簡述學生近期對話的情緒變化軌跡（1~2句）',
+                },
+                distressTypes: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: '歸納困擾類型標籤，例如：課業學習壓力、同儕互動衝突、家庭生活困擾、情緒調節需求、一般日常分享',
+                },
                 topics: {
                   type: Type.ARRAY,
                   items: { type: Type.STRING },
                 },
                 careKeypoints: { type: Type.STRING },
+                teacherCareSuggestions: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: '給導師或輔導端可執行之具體關懷建議（1~3項）',
+                },
                 safetyAlert: { type: Type.BOOLEAN },
+                riskSummary: {
+                  type: Type.STRING,
+                  description: '簡述風險辨識結果；若無重大安全風險則註明「目前對話暫無重大安全預警」',
+                },
               },
-              required: ['primaryEmotion', 'topics', 'careKeypoints', 'safetyAlert'],
+              required: [
+                'primaryEmotion',
+                'emotionTrajectory',
+                'distressTypes',
+                'topics',
+                'careKeypoints',
+                'teacherCareSuggestions',
+                'safetyAlert',
+                'riskSummary',
+              ],
             },
           };
           if (supportsThinkingLevel(candidate)) {
@@ -2019,7 +2158,7 @@ export function createApp() {
 
           response = await aiClient.models.generateContent({
             model: candidate,
-            contents: `請閱讀以下國小學生「${String(studentName || '同學').slice(0, 30)}」近期與校園 AI 的對話紀錄，產出給責任導師的客觀關懷摘要（繁體中文，不臆測診斷）：\n\n${transcriptText}`,
+            contents: `請閱讀以下國小學生「${String(studentName || '同學').slice(0, 30)}」近期與校園 AI 的對話紀錄，依風險辨識、情緒分析與教師關懷報告模組產出客觀關懷報告（繁體中文，不臆測診斷）：\n\n${transcriptText}`,
             config: summaryConfig,
           });
           break;
@@ -2049,11 +2188,38 @@ export function createApp() {
       usageMetrics.totalPromptTokensToday += usage?.promptTokenCount || 0;
       usageMetrics.totalOutputTokensToday += usage?.candidatesTokenCount || 0;
 
+      const finalSafetyAlert = Boolean(parsed.safetyAlert) || hasRiskInHistory;
       res.json({
         primaryEmotion: VALID_EMOTIONS.has(parsed.primaryEmotion) ? parsed.primaryEmotion : 'calm',
+        emotionTrajectory:
+          typeof parsed.emotionTrajectory === 'string' && parsed.emotionTrajectory.trim()
+            ? parsed.emotionTrajectory.trim()
+            : '整體情緒平穩，建議持續留意日常課堂互動。',
+        distressTypes:
+          Array.isArray(parsed.distressTypes) && parsed.distressTypes.length > 0
+            ? parsed.distressTypes.slice(0, 5)
+            : ['日常校園適應'],
         topics: Array.isArray(parsed.topics) ? parsed.topics.slice(0, 5) : ['日常適應'],
         careKeypoints: parsed.careKeypoints || '已完成對話瀏覽。',
-        safetyAlert: Boolean(parsed.safetyAlert),
+        teacherCareSuggestions:
+          Array.isArray(parsed.teacherCareSuggestions) && parsed.teacherCareSuggestions.length > 0
+            ? parsed.teacherCareSuggestions.slice(0, 3)
+            : [parsed.careKeypoints || '可利用課間與學生自然寒暄關心近況。'],
+        safetyAlert: finalSafetyAlert,
+        riskSummary:
+          typeof parsed.riskSummary === 'string' && parsed.riskSummary.trim()
+            ? parsed.riskSummary.trim()
+            : finalSafetyAlert
+            ? '對話脈絡中偵測到風險訊號，建議導師優先確認學生現況與安全。'
+            : '目前對話暫無重大安全預警。',
+        appliedSkills: skillSelection.skillIds,
+        skillOrchestration: skillSelection.selectedSkills.map(({ id, title, priority, mode, reason }) => ({
+          id,
+          title,
+          priority,
+          mode,
+          reason,
+        })),
         generatedBy: 'gemini',
         model: attemptedModel,
       });
@@ -2169,6 +2335,12 @@ export function createApp() {
   // Admin: AI Usage & Cost Monitoring Endpoint
   app.get('/api/admin/usage', requireAuth, requireAdmin, (_req: AuthedRequest, res: Response) => {
     rolloverMetricsIfNeeded();
+    let skillsCatalog: ReturnType<typeof getSkillsCatalogSummary> = [];
+    try {
+      skillsCatalog = getSkillsCatalogSummary();
+    } catch {
+      skillsCatalog = [];
+    }
     res.json({
       model: getConfiguredGeminiModel(),
       totalRequestsToday: usageMetrics.totalRequestsToday,
@@ -2181,6 +2353,8 @@ export function createApp() {
       adminSdkReady: adminSdkReady || hasAdminSdkCredentialsConfigured(),
       geminiKeyConfigured: Boolean(getGeminiApiKey()),
       activeUsersToday: userUsageMap.size,
+      skillsLoaded: skillsCatalog.length,
+      skillsCatalog,
       lastGeminiError: lastGeminiDiagnostic,
     });
   });

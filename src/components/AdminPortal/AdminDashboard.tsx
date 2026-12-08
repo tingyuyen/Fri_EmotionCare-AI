@@ -1645,6 +1645,37 @@ export const AdminDashboard: React.FC = () => {
                   </div>
                 )}
               </div>
+
+              {aiUsage.skillsCatalog && aiUsage.skillsCatalog.length > 0 && (
+                <div className="p-4 rounded-2xl border border-teal-200 bg-teal-50/30 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <span className="font-extrabold text-slate-800">
+                      AI Skill 模組化架構運行狀態（已載入 {aiUsage.skillsLoaded ?? aiUsage.skillsCatalog.length} 個模組）
+                    </span>
+                    <span className="text-[11px] font-semibold text-teal-700">
+                      優先執行：risk-alert（Priority 1）＋ 依情境動態協同
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {aiUsage.skillsCatalog.map((skill) => (
+                      <div
+                        key={skill.id}
+                        className="p-3 rounded-xl bg-white border border-teal-100 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-800 truncate">{skill.title}</span>
+                          <span className="px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200 text-[10px] font-mono shrink-0">
+                            P{skill.priority}
+                          </span>
+                        </div>
+                        <p className="text-[10px] font-mono text-slate-400 truncate">
+                          {skill.relativePath}（{skill.source}）
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>

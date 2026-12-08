@@ -170,6 +170,16 @@ export interface AiUsageSummary {
   adminSdkReady: boolean;
   geminiKeyConfigured: boolean;
   activeUsersToday: number;
+  skillsLoaded?: number;
+  skillsCatalog?: Array<{
+    id: string;
+    title: string;
+    priority: number;
+    relativePath: string;
+    roleAccess: UserRole[];
+    source: 'filesystem' | 'bundled';
+    overview: string;
+  }>;
 }
 
 export interface GeminiModelCheckResult {

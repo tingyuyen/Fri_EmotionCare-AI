@@ -33,9 +33,14 @@ interface StudentDetailModalProps {
 
 interface GeminiCareSummaryResult {
   primaryEmotion: MoodType;
+  emotionTrajectory?: string;
+  distressTypes?: string[];
   topics: string[];
   careKeypoints: string;
+  teacherCareSuggestions?: string[];
   safetyAlert: boolean;
+  riskSummary?: string;
+  appliedSkills?: string[];
   generatedBy?: string;
 }
 
@@ -193,10 +198,14 @@ export const StudentDetailModal: React.FC<StudentDetailModalProps> = ({
           Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
+          studentId: student.id,
           studentName: student.name,
           messages: sourceMessages.slice(-25).map((m) => ({
             sender: m.sender,
             text: m.text,
+            modelDetectedEmotion: m.modelDetectedEmotion,
+            situationCategory: m.situationCategory,
+            riskLevel: m.riskLevel,
           })),
         }),
       });
@@ -498,11 +507,52 @@ export const StudentDetailModal: React.FC<StudentDetailModalProps> = ({
                         </div>
                       </div>
 
-                      <div className="p-3 bg-white/90 rounded-xl border border-teal-100 text-xs text-slate-700 leading-relaxed">
-                        <strong className="text-teal-900 block mb-0.5">
-                          📌 教師／管理員關懷重點（Gemini 整理）：
-                        </strong>
-                        {currentSummary.careKeypoints}
+                      <div className="p-3 bg-white/90 rounded-xl border border-teal-100 text-xs text-slate-700 leading-relaxed space-y-2">
+                        <div>
+                          <strong className="text-teal-900 block mb-0.5">
+                            📌 教師／管理員關懷報告重點（Care Report Skill）：
+                          </strong>
+                          <p>{currentSummary.careKeypoints}</p>
+                        </div>
+
+                        {currentSummary.emotionTrajectory && (
+                          <div className="pt-1.5 border-t border-teal-100/70">
+                            <span className="font-bold text-slate-700">情緒走勢觀察：</span>
+                            <span className="text-slate-600">{currentSummary.emotionTrajectory}</span>
+                          </div>
+                        )}
+
+                        {currentSummary.distressTypes && currentSummary.distressTypes.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                            <span className="font-bold text-slate-700">困擾類型：</span>
+                            {currentSummary.distressTypes.map((d) => (
+                              <span
+                                key={d}
+                                className="px-2 py-0.5 rounded-md bg-teal-50 text-teal-800 border border-teal-200 text-[10px] font-bold"
+                              >
+                                {d}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {currentSummary.teacherCareSuggestions && currentSummary.teacherCareSuggestions.length > 0 && (
+                          <div className="pt-1.5 border-t border-teal-100/70">
+                            <span className="font-bold text-teal-900 block mb-1">具體關懷行動建議：</span>
+                            <ul className="list-disc pl-4 space-y-0.5 text-slate-600">
+                              {currentSummary.teacherCareSuggestions.map((s, idx) => (
+                                <li key={idx}>{s}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {currentSummary.riskSummary && (
+                          <div className="pt-1.5 border-t border-teal-100/70 text-[11px] text-slate-600">
+                            <span className="font-bold text-slate-700">安全風險檢核：</span>
+                            <span>{currentSummary.riskSummary}</span>
+                          </div>
+                        )}
                       </div>
                     </>
                   ) : (

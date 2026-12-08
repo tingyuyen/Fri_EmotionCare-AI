@@ -13,7 +13,8 @@
     "build:api": "node scripts/build-api.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js api/index.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:skills": "tsx scripts/test-skills.ts"
   },
   "dependencies": {
     "@google/genai": "^2.30.0",
