@@ -146,6 +146,26 @@ const DEPRECATED_GEMINI_MODELS = new Set([
 ]);
 const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+const GEMINI_DEFAULT_TIMEOUT_MS = 12000;
+const GEMINI_DIAGNOSTIC_TIMEOUT_MS = 8000;
+const FIRESTORE_REST_TIMEOUT_MS = 4500;
+const SERVERLESS_TOTAL_BUDGET_MS = process.env.VERCEL === '1' ? 22000 : 30000;
+
+function hasEgressProxyConfigured(): boolean {
+  return Boolean(
+    (
+      process.env.HTTPS_PROXY ||
+      process.env.HTTP_PROXY ||
+      process.env.https_proxy ||
+      process.env.http_proxy ||
+      ''
+    ).trim()
+  );
+}
+
+function getRemainingBudgetMs(startedAtMs: number, budgetMs = SERVERLESS_TOTAL_BUDGET_MS): number {
+  return Math.max(0, budgetMs - (Date.now() - startedAtMs));
+}
 
 function supportsThinkingLevel(model: string): boolean {
   const m = model.trim().toLowerCase();
@@ -209,6 +229,7 @@ function getGeminiClient(): GoogleGenAI | null {
     cachedAiClient = new GoogleGenAI({
       apiKey: key,
       httpOptions: {
+        timeout: GEMINI_DEFAULT_TIMEOUT_MS,
         headers: {
           'User-Agent': 'aistudio-build',
         },
@@ -289,7 +310,7 @@ function classifyGeminiError(err: any, model: string): ClassifiedGeminiError {
     lower.includes('not supported for generatecontent')
   ) {
     return {
-      httpStatus: 503,
+      httpStatus: 502,
       errorCode: 'GEMINI_MODEL_UNAVAILABLE',
       category: 'model',
       userMessage: `目前指定的 AI 模型（${model}）不可用或不支援此請求，請聯絡管理員檢查模型設定。`,
@@ -324,10 +345,29 @@ function classifyGeminiError(err: any, model: string): ClassifiedGeminiError {
     };
   }
 
-  if (
-    lower.includes('fetch failed') ||
-    ['ENOTFOUND', 'ECONNREFUSED', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(causeCode)
-  ) {
+  const errName = String(err?.name || '');
+  const isTimeout =
+    errName === 'TimeoutError' ||
+    errName === 'AbortError' ||
+    upstreamStatus === 504 ||
+    ['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT', 'ETIMEDOUT'].includes(causeCode) ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('aborted') ||
+    rawMessage === 'SERVERLESS_TIME_BUDGET_EXCEEDED';
+
+  if (isTimeout) {
+    return {
+      httpStatus: 504,
+      errorCode: 'GEMINI_TIMEOUT',
+      category: 'deployment',
+      userMessage: `心心 AI 回應等待逾時（模型 ${model}），系統已主動中止等待以避免伺服器掛起，請稍後再試。`,
+      rawMessage,
+      upstreamStatus,
+    };
+  }
+
+  if (lower.includes('fetch failed') || ['ENOTFOUND', 'ECONNREFUSED'].includes(causeCode)) {
     return {
       httpStatus: 503,
       errorCode: 'GEMINI_NETWORK_ERROR',
@@ -386,6 +426,7 @@ function logServerDiagnostic(params: {
     upstreamStatus: params.upstreamStatus ?? null,
     runtime: process.env.VERCEL === '1' ? 'vercel' : 'node',
     hasGeminiKey: Boolean(getGeminiApiKey()),
+    hasEgressProxy: hasEgressProxyConfigured(),
     firebaseProjectConfigured: Boolean(fbConfig.projectId),
     message: params.message.slice(0, 300),
     timestamp,
@@ -500,6 +541,7 @@ async function firestoreRestGet(docPath: string, idToken: string): Promise<Recor
   const url = `https://firestore.googleapis.com/v1/projects/${fbConfig.projectId}/databases/${fbConfig.firestoreDatabaseId}/documents/${docPath}`;
   const resp = await fetch(url, {
     headers: { Authorization: `Bearer ${idToken}` },
+    signal: AbortSignal.timeout(FIRESTORE_REST_TIMEOUT_MS),
   });
   if (resp.status === 404) return null;
   if (!resp.ok) {
@@ -528,6 +570,7 @@ async function firestoreRestCreateDoc(
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ fields }),
+    signal: AbortSignal.timeout(FIRESTORE_REST_TIMEOUT_MS),
   });
   if (!resp.ok) {
     const errText = await resp.text();
@@ -556,6 +599,7 @@ async function firestoreRestSetDoc(
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ fields }),
+    signal: AbortSignal.timeout(FIRESTORE_REST_TIMEOUT_MS),
   });
   if (!resp.ok) {
     const errText = await resp.text();
@@ -591,6 +635,7 @@ async function firestoreRestQueryByField(
         },
       },
     }),
+    signal: AbortSignal.timeout(FIRESTORE_REST_TIMEOUT_MS),
   });
   if (!resp.ok) {
     const errText = await resp.text();
@@ -1154,6 +1199,7 @@ export async function generateXinxinReply(params: {
   priorHighestRisk?: RiskLevel;
   priorHighRiskUnresolved?: boolean;
   priorUnresolvedEvents?: string[];
+  requestStartedAtMs?: number;
   openAlerts?: Array<{
     id?: string;
     situationCategory?: string;
@@ -1189,6 +1235,7 @@ export async function generateXinxinReply(params: {
   if (!aiClient) {
     throw new Error('GEMINI_API_KEY_MISSING');
   }
+  const requestStartedAtMs = params.requestStartedAtMs ?? Date.now();
 
   const trimmedMessage = params.message.trim().slice(0, MAX_MESSAGE_LENGTH);
   const allPrior = [...params.priorMessages];
@@ -1381,12 +1428,20 @@ export async function generateXinxinReply(params: {
   const attemptNotes: string[] = [];
 
   for (const candidate of candidateModels) {
+    const remainingMs = getRemainingBudgetMs(requestStartedAtMs);
+    if (remainingMs < 3500) {
+      attemptNotes.push(`${candidate}: SKIPPED_BUDGET(${remainingMs}ms left)`);
+      break;
+    }
+    const attemptTimeoutMs = Math.max(3000, Math.min(11500, remainingMs - 1000));
     modelUsed = candidate;
     try {
       const requestConfig: Record<string, any> = {
         systemInstruction: fullSystemInstruction,
         responseMimeType: 'application/json',
         responseSchema: CHAT_RESPONSE_SCHEMA,
+        httpOptions: { timeout: attemptTimeoutMs },
+        abortSignal: AbortSignal.timeout(attemptTimeoutMs),
       };
       if (supportsThinkingLevel(candidate)) {
         requestConfig.thinkingConfig = {
@@ -1408,8 +1463,12 @@ export async function generateXinxinReply(params: {
       );
       const isKeyOrNetworkError =
         classified.category === 'api_key' || classified.errorCode === 'GEMINI_NETWORK_ERROR';
+      const remainingAfterFail = getRemainingBudgetMs(requestStartedAtMs);
+      const hasBudgetForFallback = remainingAfterFail >= 4500;
       const canFallback =
-        !isKeyOrNetworkError && candidate !== candidateModels[candidateModels.length - 1];
+        !isKeyOrNetworkError &&
+        hasBudgetForFallback &&
+        candidate !== candidateModels[candidateModels.length - 1];
       if (canFallback) {
         logServerDiagnostic({
           level: 'warn',
@@ -1418,9 +1477,12 @@ export async function generateXinxinReply(params: {
           errorCode: classified.errorCode,
           model: candidate,
           upstreamStatus: classified.upstreamStatus,
-          message: `Model "${candidate}" failed (${classified.errorCode}); retrying with "${FALLBACK_GEMINI_MODEL}". Detail: ${sanitizeErrorDetail(classified.rawMessage)}`,
+          message: `Model "${candidate}" failed (${classified.errorCode}); retrying with "${FALLBACK_GEMINI_MODEL}" (${remainingAfterFail}ms budget left). Detail: ${sanitizeErrorDetail(classified.rawMessage)}`,
         });
         continue;
+      }
+      if (!isKeyOrNetworkError && !hasBudgetForFallback && candidate !== candidateModels[candidateModels.length - 1]) {
+        attemptNotes.push(`fallback skipped: remaining budget ${remainingAfterFail}ms`);
       }
       throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
         _attemptedModel: candidate,
@@ -1430,7 +1492,7 @@ export async function generateXinxinReply(params: {
   }
 
   if (!response) {
-    throw Object.assign(lastError || new Error('GEMINI_UPSTREAM_ERROR'), {
+    throw Object.assign(lastError || new Error('SERVERLESS_TIME_BUDGET_EXCEEDED'), {
       _attemptedModel: modelUsed,
       _attemptedModels: attemptNotes,
     });
@@ -1608,6 +1670,9 @@ export function createApp() {
       model: getConfiguredGeminiModel(),
       fallbackModel: FALLBACK_GEMINI_MODEL,
       hasGeminiKey: Boolean(getGeminiApiKey()),
+      hasEgressProxy: hasEgressProxyConfigured(),
+      hasGeminiBaseUrlOverride: Boolean((process.env.GOOGLE_GEMINI_BASE_URL || '').trim()),
+      sdkTimeoutMs: GEMINI_DEFAULT_TIMEOUT_MS,
       firebaseProjectConfigured: Boolean(fbConfig.projectId),
       firestoreDatabaseConfigured: Boolean(fbConfig.firestoreDatabaseId),
       adminSdkReady: adminSdkReady || hasAdminSdkCredentialsConfigured(),
@@ -1663,6 +1728,7 @@ export function createApp() {
 
   // Main Gemini Chat Endpoint (Verified Firebase Auth + Session Isolation + Firestore History Recovery + Risk Continuity)
   app.post('/api/gemini/chat', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const requestStartedAtMs = Date.now();
     rolloverMetricsIfNeeded();
     const authUser = req.authUser!;
     const callerProfile = req.callerProfile;
@@ -1852,6 +1918,7 @@ export function createApp() {
         priorUnresolvedEvents: Array.isArray(sessionDoc?.unresolvedEvents)
           ? sessionDoc!.unresolvedEvents.filter((e: any) => typeof e === 'string')
           : undefined,
+        requestStartedAtMs,
         openAlerts: openSessionAlerts,
         resolvedAlerts: resolvedSessionAlerts,
       });
@@ -2016,6 +2083,7 @@ export function createApp() {
 
   // Teacher/Admin AI Care Report endpoint integrating risk-alert -> emotion-tracking -> care-report Skills
   app.post('/api/gemini/summarize-student', requireAuth, requireTeacherOrAdmin, async (req: AuthedRequest, res: Response) => {
+    const requestStartedAtMs = Date.now();
     rolloverMetricsIfNeeded();
     const authUser = req.authUser!;
     const aiClient = getGeminiClient();
@@ -2097,9 +2165,16 @@ export function createApp() {
 
     let attemptedModel = primaryModel;
     const attemptNotes: string[] = [];
+    let lastSummaryErr: any = null;
     try {
       let response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>> | null = null;
       for (const candidate of candidateModels) {
+        const remainingMs = getRemainingBudgetMs(requestStartedAtMs);
+        if (remainingMs < 3500) {
+          attemptNotes.push(`${candidate}: SKIPPED_BUDGET(${remainingMs}ms left)`);
+          break;
+        }
+        const attemptTimeoutMs = Math.max(3000, Math.min(11500, remainingMs - 1000));
         attemptedModel = candidate;
         try {
           const summaryConfig: Record<string, any> = {
@@ -2108,6 +2183,8 @@ export function createApp() {
               skillSelection.collaborativeInstruction,
             ].join('\n\n'),
             responseMimeType: 'application/json',
+            httpOptions: { timeout: attemptTimeoutMs },
+            abortSignal: AbortSignal.timeout(attemptTimeoutMs),
             responseSchema: {
               type: Type.OBJECT,
               properties: {
@@ -2163,6 +2240,7 @@ export function createApp() {
           });
           break;
         } catch (modelErr: any) {
+          lastSummaryErr = modelErr;
           const classifiedModelErr = classifyGeminiError(modelErr, candidate);
           attemptNotes.push(
             `${candidate}: ${classifiedModelErr.errorCode}${classifiedModelErr.upstreamStatus ? `(${classifiedModelErr.upstreamStatus})` : ''}`
@@ -2170,7 +2248,12 @@ export function createApp() {
           const isKeyOrNetworkError =
             classifiedModelErr.category === 'api_key' ||
             classifiedModelErr.errorCode === 'GEMINI_NETWORK_ERROR';
-          if (!isKeyOrNetworkError && candidate !== candidateModels[candidateModels.length - 1]) {
+          const remainingAfterFail = getRemainingBudgetMs(requestStartedAtMs);
+          if (
+            !isKeyOrNetworkError &&
+            remainingAfterFail >= 4500 &&
+            candidate !== candidateModels[candidateModels.length - 1]
+          ) {
             continue;
           }
           throw modelErr;
@@ -2178,7 +2261,7 @@ export function createApp() {
       }
 
       if (!response) {
-        throw new Error('EMPTY_GEMINI_RESPONSE');
+        throw lastSummaryErr || new Error('SERVERLESS_TIME_BUDGET_EXCEEDED');
       }
 
       const parsed = JSON.parse((response.text ?? '{}').trim());
@@ -2248,8 +2331,9 @@ export function createApp() {
     }
   });
 
-  // Admin: Live Gemini Model & API Key Diagnostic Check (runs real generateContent smoke test)
+  // Admin: Live Gemini Model & API Key Diagnostic Check (runs parallel generateContent smoke tests with bounded timeouts)
   app.get('/api/admin/gemini-check', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
+    const checkStartedAtMs = Date.now();
     const aiClient = getGeminiClient();
     const configuredModel = getConfiguredGeminiModel();
     const rawExtraModel = typeof req.query?.testModel === 'string' ? req.query.testModel.trim() : '';
@@ -2269,7 +2353,10 @@ export function createApp() {
         fallbackModel: FALLBACK_GEMINI_MODEL,
         hasGeminiKey: false,
         runtime: process.env.VERCEL === '1' ? 'vercel' : 'node',
+        hasEgressProxy: hasEgressProxyConfigured(),
         hasGeminiBaseUrlOverride: Boolean((process.env.GOOGLE_GEMINI_BASE_URL || '').trim()),
+        sdkTimeoutMs: GEMINI_DIAGNOSTIC_TIMEOUT_MS,
+        totalElapsedMs: Date.now() - checkStartedAtMs,
       });
       return;
     }
@@ -2277,6 +2364,49 @@ export function createApp() {
     const modelsToCheck = Array.from(
       new Set([configuredModel, FALLBACK_GEMINI_MODEL, extraModel].filter(Boolean))
     );
+
+    const results = await Promise.all(
+      modelsToCheck.map(async (modelName) => {
+        const started = Date.now();
+        try {
+          const testConfig: Record<string, any> = {
+            httpOptions: { timeout: GEMINI_DIAGNOSTIC_TIMEOUT_MS },
+            abortSignal: AbortSignal.timeout(GEMINI_DIAGNOSTIC_TIMEOUT_MS),
+          };
+          if (supportsThinkingLevel(modelName)) {
+            testConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+          }
+          const testRes = await aiClient.models.generateContent({
+            model: modelName,
+            contents: 'Reply with OK',
+            config: testConfig,
+          });
+          const replyPreview = (testRes.text ?? '').trim().slice(0, 40);
+          return [
+            modelName,
+            {
+              available: Boolean(replyPreview),
+              latencyMs: Date.now() - started,
+              detail: replyPreview ? `OK (${replyPreview})` : 'Empty response text',
+            },
+          ] as const;
+        } catch (err: any) {
+          const classified = classifyGeminiError(err, modelName);
+          return [
+            modelName,
+            {
+              available: false,
+              latencyMs: Date.now() - started,
+              upstreamStatus: classified.upstreamStatus,
+              errorCode: classified.errorCode,
+              category: classified.category,
+              detail: sanitizeErrorDetail(classified.rawMessage),
+            },
+          ] as const;
+        }
+      })
+    );
+
     const checks: Record<
       string,
       {
@@ -2287,38 +2417,7 @@ export function createApp() {
         category?: string;
         detail?: string;
       }
-    > = {};
-
-    for (const modelName of modelsToCheck) {
-      const started = Date.now();
-      try {
-        const testConfig: Record<string, any> = {};
-        if (supportsThinkingLevel(modelName)) {
-          testConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-        }
-        const testRes = await aiClient.models.generateContent({
-          model: modelName,
-          contents: 'Reply with OK',
-          config: testConfig,
-        });
-        const replyPreview = (testRes.text ?? '').trim().slice(0, 40);
-        checks[modelName] = {
-          available: Boolean(replyPreview),
-          latencyMs: Date.now() - started,
-          detail: replyPreview ? `OK (${replyPreview})` : 'Empty response text',
-        };
-      } catch (err: any) {
-        const classified = classifyGeminiError(err, modelName);
-        checks[modelName] = {
-          available: false,
-          latencyMs: Date.now() - started,
-          upstreamStatus: classified.upstreamStatus,
-          errorCode: classified.errorCode,
-          category: classified.category,
-          detail: sanitizeErrorDetail(classified.rawMessage),
-        };
-      }
-    }
+    > = Object.fromEntries(results);
 
     res.json({
       ok: Object.values(checks).some((c) => c.available),
@@ -2326,7 +2425,10 @@ export function createApp() {
       fallbackModel: FALLBACK_GEMINI_MODEL,
       hasGeminiKey: true,
       runtime: process.env.VERCEL === '1' ? 'vercel' : 'node',
+      hasEgressProxy: hasEgressProxyConfigured(),
       hasGeminiBaseUrlOverride: Boolean((process.env.GOOGLE_GEMINI_BASE_URL || '').trim()),
+      sdkTimeoutMs: GEMINI_DIAGNOSTIC_TIMEOUT_MS,
+      totalElapsedMs: Date.now() - checkStartedAtMs,
       checks,
       lastGeminiError: lastGeminiDiagnostic,
     });

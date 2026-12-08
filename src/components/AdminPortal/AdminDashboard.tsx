@@ -1599,6 +1599,16 @@ export const AdminDashboard: React.FC = () => {
                       <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 font-mono">
                         Base URL 覆寫：{geminiDiag.hasGeminiBaseUrlOverride ? '有（Proxy/自訂）' : '無（直連公開端點）'}
                       </span>
+                      {typeof geminiDiag.hasEgressProxy === 'boolean' && (
+                        <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 font-mono">
+                          出站 Proxy：{geminiDiag.hasEgressProxy ? '有（環境代理）' : '無（直連）'}
+                        </span>
+                      )}
+                      {typeof geminiDiag.totalElapsedMs === 'number' && (
+                        <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 font-mono">
+                          檢測總耗時：{geminiDiag.totalElapsedMs}ms
+                        </span>
+                      )}
                     </div>
 
                     {geminiDiag.checks && (

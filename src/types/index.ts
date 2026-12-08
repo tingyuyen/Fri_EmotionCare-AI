@@ -197,7 +197,10 @@ export interface GeminiDiagnosticResult {
   fallbackModel?: string;
   hasGeminiKey: boolean;
   runtime?: string;
+  hasEgressProxy?: boolean;
   hasGeminiBaseUrlOverride?: boolean;
+  sdkTimeoutMs?: number;
+  totalElapsedMs?: number;
   errorCode?: string;
   errorCategory?: string;
   checks?: Record<string, GeminiModelCheckResult>;
