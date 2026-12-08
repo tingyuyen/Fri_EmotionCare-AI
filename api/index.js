@@ -624,11 +624,14 @@ var DEPRECATED_GEMINI_MODELS = /* @__PURE__ */ new Set([
   "gemini-2.0-flash-thinking"
 ]);
 var DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen";
-var FALLBACK_GEMINI_MODEL = "gemini-3.1-flash-lite";
-var GEMINI_DEFAULT_TIMEOUT_MS = 12e3;
-var GEMINI_DIAGNOSTIC_TIMEOUT_MS = 8e3;
+var FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite";
+var TEST_DIAGNOSTIC_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+var GEMINI_MIN_TIMEOUT_MS = 15e3;
+var GEMINI_DEFAULT_TIMEOUT_MS = 18e3;
+var GEMINI_DIAGNOSTIC_TIMEOUT_MS = 15e3;
 var FIRESTORE_REST_TIMEOUT_MS = 4500;
-var SERVERLESS_TOTAL_BUDGET_MS = process.env.VERCEL === "1" ? 22e3 : 3e4;
+var MAX_GEMINI_ATTEMPTS = 2;
+var SERVERLESS_TOTAL_BUDGET_MS = process.env.VERCEL === "1" ? 5e4 : 55e3;
 function hasEgressProxyConfigured() {
   return Boolean(
     (process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy || "").trim()
@@ -637,12 +640,22 @@ function hasEgressProxyConfigured() {
 function getRemainingBudgetMs(startedAtMs, budgetMs = SERVERLESS_TOTAL_BUDGET_MS) {
   return Math.max(0, budgetMs - (Date.now() - startedAtMs));
 }
+function resolveAttemptTimeoutMs(remainingMs) {
+  const safeCeiling = Math.min(GEMINI_DEFAULT_TIMEOUT_MS, remainingMs - 2e3);
+  if (safeCeiling < GEMINI_MIN_TIMEOUT_MS) {
+    return null;
+  }
+  return Math.max(GEMINI_MIN_TIMEOUT_MS, safeCeiling);
+}
 function supportsThinkingLevel(model) {
   const m = model.trim().toLowerCase();
   return (m.startsWith("gemini-3") || m.startsWith("gemini-4")) && !m.includes("image") && !m.includes("tts") && !m.includes("live");
 }
 function getCandidateModels(primaryModel) {
-  return Array.from(new Set([primaryModel, FALLBACK_GEMINI_MODEL].filter(Boolean)));
+  return Array.from(new Set([primaryModel, FALLBACK_GEMINI_MODEL].filter(Boolean))).slice(
+    0,
+    MAX_GEMINI_ATTEMPTS
+  );
 }
 function sanitizeErrorDetail(raw) {
   return String(raw || "").replace(/AIza[0-9A-Za-z_-]{10,}/g, "[REDACTED_KEY]").replace(/\s+/g, " ").trim().slice(0, 240);
@@ -1597,13 +1610,19 @@ ${alertExcerpts}`);
   let modelUsed = primaryModel;
   let lastError = null;
   const attemptNotes = [];
+  let attemptsMade = 0;
   for (const candidate of candidateModels) {
-    const remainingMs = getRemainingBudgetMs(requestStartedAtMs);
-    if (remainingMs < 3500) {
-      attemptNotes.push(`${candidate}: SKIPPED_BUDGET(${remainingMs}ms left)`);
+    if (attemptsMade >= MAX_GEMINI_ATTEMPTS) {
+      attemptNotes.push(`${candidate}: SKIPPED_MAX_ATTEMPTS(${MAX_GEMINI_ATTEMPTS})`);
       break;
     }
-    const attemptTimeoutMs = Math.max(3e3, Math.min(11500, remainingMs - 1e3));
+    const remainingMs = getRemainingBudgetMs(requestStartedAtMs);
+    const attemptTimeoutMs = resolveAttemptTimeoutMs(remainingMs);
+    if (attemptTimeoutMs === null) {
+      attemptNotes.push(`${candidate}: SKIPPED_BUDGET(${remainingMs}ms left < ${GEMINI_MIN_TIMEOUT_MS + 2e3}ms)`);
+      break;
+    }
+    attemptsMade += 1;
     modelUsed = candidate;
     try {
       const requestConfig = {
@@ -1630,10 +1649,10 @@ ${alertExcerpts}`);
       attemptNotes.push(
         `${candidate}: ${classified.errorCode}${classified.upstreamStatus ? `(${classified.upstreamStatus})` : ""}`
       );
-      const isKeyOrNetworkError = classified.category === "api_key" || classified.errorCode === "GEMINI_NETWORK_ERROR";
+      const isNonRetryableError = classified.category === "api_key" || classified.errorCode === "GEMINI_NETWORK_ERROR" || classified.errorCode === "GEMINI_TIMEOUT" || classified.errorCode === "GEMINI_BAD_REQUEST";
       const remainingAfterFail = getRemainingBudgetMs(requestStartedAtMs);
-      const hasBudgetForFallback = remainingAfterFail >= 4500;
-      const canFallback = !isKeyOrNetworkError && hasBudgetForFallback && candidate !== candidateModels[candidateModels.length - 1];
+      const hasBudgetForFallback = remainingAfterFail >= GEMINI_MIN_TIMEOUT_MS + 2e3;
+      const canFallback = !isNonRetryableError && hasBudgetForFallback && attemptsMade < MAX_GEMINI_ATTEMPTS && candidate !== candidateModels[candidateModels.length - 1];
       if (canFallback) {
         logServerDiagnostic({
           level: "warn",
@@ -1642,11 +1661,11 @@ ${alertExcerpts}`);
           errorCode: classified.errorCode,
           model: candidate,
           upstreamStatus: classified.upstreamStatus,
-          message: `Model "${candidate}" failed (${classified.errorCode}); retrying with "${FALLBACK_GEMINI_MODEL}" (${remainingAfterFail}ms budget left). Detail: ${sanitizeErrorDetail(classified.rawMessage)}`
+          message: `Model "${candidate}" failed (${classified.errorCode}); trying fallback "${FALLBACK_GEMINI_MODEL}" (${remainingAfterFail}ms budget left). Detail: ${sanitizeErrorDetail(classified.rawMessage)}`
         });
         continue;
       }
-      if (!isKeyOrNetworkError && !hasBudgetForFallback && candidate !== candidateModels[candidateModels.length - 1]) {
+      if (!isNonRetryableError && !hasBudgetForFallback && candidate !== candidateModels[candidateModels.length - 1]) {
         attemptNotes.push(`fallback skipped: remaining budget ${remainingAfterFail}ms`);
       }
       throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
@@ -2155,15 +2174,21 @@ function createApp() {
     let attemptedModel = primaryModel;
     const attemptNotes = [];
     let lastSummaryErr = null;
+    let attemptsMade = 0;
     try {
       let response = null;
       for (const candidate of candidateModels) {
-        const remainingMs = getRemainingBudgetMs(requestStartedAtMs);
-        if (remainingMs < 3500) {
-          attemptNotes.push(`${candidate}: SKIPPED_BUDGET(${remainingMs}ms left)`);
+        if (attemptsMade >= MAX_GEMINI_ATTEMPTS) {
+          attemptNotes.push(`${candidate}: SKIPPED_MAX_ATTEMPTS(${MAX_GEMINI_ATTEMPTS})`);
           break;
         }
-        const attemptTimeoutMs = Math.max(3e3, Math.min(11500, remainingMs - 1e3));
+        const remainingMs = getRemainingBudgetMs(requestStartedAtMs);
+        const attemptTimeoutMs = resolveAttemptTimeoutMs(remainingMs);
+        if (attemptTimeoutMs === null) {
+          attemptNotes.push(`${candidate}: SKIPPED_BUDGET(${remainingMs}ms left < ${GEMINI_MIN_TIMEOUT_MS + 2e3}ms)`);
+          break;
+        }
+        attemptsMade += 1;
         attemptedModel = candidate;
         try {
           const summaryConfig = {
@@ -2235,9 +2260,9 @@ ${transcriptText}`,
           attemptNotes.push(
             `${candidate}: ${classifiedModelErr.errorCode}${classifiedModelErr.upstreamStatus ? `(${classifiedModelErr.upstreamStatus})` : ""}`
           );
-          const isKeyOrNetworkError = classifiedModelErr.category === "api_key" || classifiedModelErr.errorCode === "GEMINI_NETWORK_ERROR";
+          const isNonRetryableError = classifiedModelErr.category === "api_key" || classifiedModelErr.errorCode === "GEMINI_NETWORK_ERROR" || classifiedModelErr.errorCode === "GEMINI_TIMEOUT" || classifiedModelErr.errorCode === "GEMINI_BAD_REQUEST";
           const remainingAfterFail = getRemainingBudgetMs(requestStartedAtMs);
-          if (!isKeyOrNetworkError && remainingAfterFail >= 4500 && candidate !== candidateModels[candidateModels.length - 1]) {
+          if (!isNonRetryableError && remainingAfterFail >= GEMINI_MIN_TIMEOUT_MS + 2e3 && attemptsMade < MAX_GEMINI_ATTEMPTS && candidate !== candidateModels[candidateModels.length - 1]) {
             continue;
           }
           throw modelErr;
@@ -2320,7 +2345,7 @@ ${transcriptText}`,
       return;
     }
     const modelsToCheck = Array.from(
-      new Set([configuredModel, FALLBACK_GEMINI_MODEL, extraModel].filter(Boolean))
+      new Set([configuredModel, ...TEST_DIAGNOSTIC_MODELS, extraModel].filter(Boolean))
     );
     const results = await Promise.all(
       modelsToCheck.map(async (modelName) => {

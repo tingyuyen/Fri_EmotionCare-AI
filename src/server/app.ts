@@ -145,11 +145,14 @@ const DEPRECATED_GEMINI_MODELS = new Set([
   'gemini-2.0-flash-thinking',
 ]);
 const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
-const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite';
-const GEMINI_DEFAULT_TIMEOUT_MS = 12000;
-const GEMINI_DIAGNOSTIC_TIMEOUT_MS = 8000;
+const FALLBACK_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const TEST_DIAGNOSTIC_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'] as const;
+const GEMINI_MIN_TIMEOUT_MS = 15000;
+const GEMINI_DEFAULT_TIMEOUT_MS = 18000;
+const GEMINI_DIAGNOSTIC_TIMEOUT_MS = 15000;
 const FIRESTORE_REST_TIMEOUT_MS = 4500;
-const SERVERLESS_TOTAL_BUDGET_MS = process.env.VERCEL === '1' ? 22000 : 30000;
+const MAX_GEMINI_ATTEMPTS = 2;
+const SERVERLESS_TOTAL_BUDGET_MS = process.env.VERCEL === '1' ? 50000 : 55000;
 
 function hasEgressProxyConfigured(): boolean {
   return Boolean(
@@ -167,6 +170,15 @@ function getRemainingBudgetMs(startedAtMs: number, budgetMs = SERVERLESS_TOTAL_B
   return Math.max(0, budgetMs - (Date.now() - startedAtMs));
 }
 
+function resolveAttemptTimeoutMs(remainingMs: number): number | null {
+  // Google Gemini API rejects server deadlines < 10s; enforce >= 15000ms
+  const safeCeiling = Math.min(GEMINI_DEFAULT_TIMEOUT_MS, remainingMs - 2000);
+  if (safeCeiling < GEMINI_MIN_TIMEOUT_MS) {
+    return null;
+  }
+  return Math.max(GEMINI_MIN_TIMEOUT_MS, safeCeiling);
+}
+
 function supportsThinkingLevel(model: string): boolean {
   const m = model.trim().toLowerCase();
   return (
@@ -178,7 +190,10 @@ function supportsThinkingLevel(model: string): boolean {
 }
 
 function getCandidateModels(primaryModel: string): string[] {
-  return Array.from(new Set([primaryModel, FALLBACK_GEMINI_MODEL].filter(Boolean)));
+  return Array.from(new Set([primaryModel, FALLBACK_GEMINI_MODEL].filter(Boolean))).slice(
+    0,
+    MAX_GEMINI_ATTEMPTS
+  );
 }
 
 function sanitizeErrorDetail(raw: string): string {
@@ -1426,14 +1441,20 @@ export async function generateXinxinReply(params: {
   let modelUsed = primaryModel;
   let lastError: any = null;
   const attemptNotes: string[] = [];
+  let attemptsMade = 0;
 
   for (const candidate of candidateModels) {
-    const remainingMs = getRemainingBudgetMs(requestStartedAtMs);
-    if (remainingMs < 3500) {
-      attemptNotes.push(`${candidate}: SKIPPED_BUDGET(${remainingMs}ms left)`);
+    if (attemptsMade >= MAX_GEMINI_ATTEMPTS) {
+      attemptNotes.push(`${candidate}: SKIPPED_MAX_ATTEMPTS(${MAX_GEMINI_ATTEMPTS})`);
       break;
     }
-    const attemptTimeoutMs = Math.max(3000, Math.min(11500, remainingMs - 1000));
+    const remainingMs = getRemainingBudgetMs(requestStartedAtMs);
+    const attemptTimeoutMs = resolveAttemptTimeoutMs(remainingMs);
+    if (attemptTimeoutMs === null) {
+      attemptNotes.push(`${candidate}: SKIPPED_BUDGET(${remainingMs}ms left < ${GEMINI_MIN_TIMEOUT_MS + 2000}ms)`);
+      break;
+    }
+    attemptsMade += 1;
     modelUsed = candidate;
     try {
       const requestConfig: Record<string, any> = {
@@ -1461,13 +1482,17 @@ export async function generateXinxinReply(params: {
       attemptNotes.push(
         `${candidate}: ${classified.errorCode}${classified.upstreamStatus ? `(${classified.upstreamStatus})` : ''}`
       );
-      const isKeyOrNetworkError =
-        classified.category === 'api_key' || classified.errorCode === 'GEMINI_NETWORK_ERROR';
+      const isNonRetryableError =
+        classified.category === 'api_key' ||
+        classified.errorCode === 'GEMINI_NETWORK_ERROR' ||
+        classified.errorCode === 'GEMINI_TIMEOUT' ||
+        classified.errorCode === 'GEMINI_BAD_REQUEST';
       const remainingAfterFail = getRemainingBudgetMs(requestStartedAtMs);
-      const hasBudgetForFallback = remainingAfterFail >= 4500;
+      const hasBudgetForFallback = remainingAfterFail >= GEMINI_MIN_TIMEOUT_MS + 2000;
       const canFallback =
-        !isKeyOrNetworkError &&
+        !isNonRetryableError &&
         hasBudgetForFallback &&
+        attemptsMade < MAX_GEMINI_ATTEMPTS &&
         candidate !== candidateModels[candidateModels.length - 1];
       if (canFallback) {
         logServerDiagnostic({
@@ -1477,11 +1502,11 @@ export async function generateXinxinReply(params: {
           errorCode: classified.errorCode,
           model: candidate,
           upstreamStatus: classified.upstreamStatus,
-          message: `Model "${candidate}" failed (${classified.errorCode}); retrying with "${FALLBACK_GEMINI_MODEL}" (${remainingAfterFail}ms budget left). Detail: ${sanitizeErrorDetail(classified.rawMessage)}`,
+          message: `Model "${candidate}" failed (${classified.errorCode}); trying fallback "${FALLBACK_GEMINI_MODEL}" (${remainingAfterFail}ms budget left). Detail: ${sanitizeErrorDetail(classified.rawMessage)}`,
         });
         continue;
       }
-      if (!isKeyOrNetworkError && !hasBudgetForFallback && candidate !== candidateModels[candidateModels.length - 1]) {
+      if (!isNonRetryableError && !hasBudgetForFallback && candidate !== candidateModels[candidateModels.length - 1]) {
         attemptNotes.push(`fallback skipped: remaining budget ${remainingAfterFail}ms`);
       }
       throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
@@ -2166,15 +2191,21 @@ export function createApp() {
     let attemptedModel = primaryModel;
     const attemptNotes: string[] = [];
     let lastSummaryErr: any = null;
+    let attemptsMade = 0;
     try {
       let response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>> | null = null;
       for (const candidate of candidateModels) {
-        const remainingMs = getRemainingBudgetMs(requestStartedAtMs);
-        if (remainingMs < 3500) {
-          attemptNotes.push(`${candidate}: SKIPPED_BUDGET(${remainingMs}ms left)`);
+        if (attemptsMade >= MAX_GEMINI_ATTEMPTS) {
+          attemptNotes.push(`${candidate}: SKIPPED_MAX_ATTEMPTS(${MAX_GEMINI_ATTEMPTS})`);
           break;
         }
-        const attemptTimeoutMs = Math.max(3000, Math.min(11500, remainingMs - 1000));
+        const remainingMs = getRemainingBudgetMs(requestStartedAtMs);
+        const attemptTimeoutMs = resolveAttemptTimeoutMs(remainingMs);
+        if (attemptTimeoutMs === null) {
+          attemptNotes.push(`${candidate}: SKIPPED_BUDGET(${remainingMs}ms left < ${GEMINI_MIN_TIMEOUT_MS + 2000}ms)`);
+          break;
+        }
+        attemptsMade += 1;
         attemptedModel = candidate;
         try {
           const summaryConfig: Record<string, any> = {
@@ -2245,13 +2276,16 @@ export function createApp() {
           attemptNotes.push(
             `${candidate}: ${classifiedModelErr.errorCode}${classifiedModelErr.upstreamStatus ? `(${classifiedModelErr.upstreamStatus})` : ''}`
           );
-          const isKeyOrNetworkError =
+          const isNonRetryableError =
             classifiedModelErr.category === 'api_key' ||
-            classifiedModelErr.errorCode === 'GEMINI_NETWORK_ERROR';
+            classifiedModelErr.errorCode === 'GEMINI_NETWORK_ERROR' ||
+            classifiedModelErr.errorCode === 'GEMINI_TIMEOUT' ||
+            classifiedModelErr.errorCode === 'GEMINI_BAD_REQUEST';
           const remainingAfterFail = getRemainingBudgetMs(requestStartedAtMs);
           if (
-            !isKeyOrNetworkError &&
-            remainingAfterFail >= 4500 &&
+            !isNonRetryableError &&
+            remainingAfterFail >= GEMINI_MIN_TIMEOUT_MS + 2000 &&
+            attemptsMade < MAX_GEMINI_ATTEMPTS &&
             candidate !== candidateModels[candidateModels.length - 1]
           ) {
             continue;
@@ -2362,7 +2396,7 @@ export function createApp() {
     }
 
     const modelsToCheck = Array.from(
-      new Set([configuredModel, FALLBACK_GEMINI_MODEL, extraModel].filter(Boolean))
+      new Set([configuredModel, ...TEST_DIAGNOSTIC_MODELS, extraModel].filter(Boolean))
     );
 
     const results = await Promise.all(

@@ -5,7 +5,7 @@
   "functions": {
     "api/index.js": {
       "includeFiles": "{firebase-applet-config.json,skills/**}",
-      "maxDuration": 30
+      "maxDuration": 60
     }
   },
   "rewrites": [

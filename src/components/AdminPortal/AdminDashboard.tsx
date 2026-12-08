@@ -91,7 +91,7 @@ export const AdminDashboard: React.FC = () => {
   const [loadingUsage, setLoadingUsage] = useState(false);
   const [geminiDiag, setGeminiDiag] = useState<GeminiDiagnosticResult | null>(null);
   const [runningGeminiDiag, setRunningGeminiDiag] = useState(false);
-  const [customTestModel, setCustomTestModel] = useState('gemini-2.5-flash');
+  const [customTestModel, setCustomTestModel] = useState('gemini-3.5-flash-lite');
 
   // Class Form State
   const [showAddClass, setShowAddClass] = useState(false);
@@ -1564,7 +1564,7 @@ export const AdminDashboard: React.FC = () => {
                       各 Gemini 模型即時實測（generateContent 診斷）
                     </span>
                     <span className="text-[11px] text-slate-500">
-                      實際對目前主模型（gemini-4-hydrogen）、備援模型（gemini-3.1-flash-lite）及自訂測試模型送出測試請求，直接確認上游 HTTP 狀態與可用性。
+                      實際對目前主模型（gemini-4-hydrogen）、測試/備援模型（gemini-3.5-flash-lite、gemini-3.1-flash-lite）及自訂模型送出測試請求（timeout ≥ 15000ms），直接確認上游 HTTP 狀態與可用性。
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0 flex-wrap">
@@ -1602,6 +1602,11 @@ export const AdminDashboard: React.FC = () => {
                       {typeof geminiDiag.hasEgressProxy === 'boolean' && (
                         <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 font-mono">
                           出站 Proxy：{geminiDiag.hasEgressProxy ? '有（環境代理）' : '無（直連）'}
+                        </span>
+                      )}
+                      {typeof geminiDiag.sdkTimeoutMs === 'number' && (
+                        <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 font-mono">
+                          Timeout 上限：{geminiDiag.sdkTimeoutMs}ms
                         </span>
                       )}
                       {typeof geminiDiag.totalElapsedMs === 'number' && (
